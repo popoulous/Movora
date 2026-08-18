@@ -19,14 +19,14 @@ from movora.domain import (
     SeriesMetadata,
 )
 from movora.metadata.jikan import EpisodeTransport, fetch_episode_titles, jikan_episodes_transport
-from movora.metadata.titles import collapse_leading_particle
+from movora.metadata.titles import collapse_leading_particle, has_season_marker
 
 ANILIST_URL = "https://graphql.anilist.co"
 
 _SEARCH_QUERY = """
-query ($search: String) {
+query ($search: String, $id: Int) {
   Page(perPage: 1) {
-    media(search: $search, type: ANIME) {
+    media(search: $search, id: $id, type: ANIME) {
       id
       idMal
       title { romaji english native }
@@ -130,6 +130,13 @@ def _to_metadata(
     )
 
 
+def _titles(media: dict[str, Any]) -> str:
+    """Every romanised name AniList carries, joined — a season marker on either one is
+    the same statement, and the two spellings don't always agree."""
+    names = media.get("title") or {}
+    return " ".join(name for name in (names.get("romaji"), names.get("english")) if name)
+
+
 def _tv_relation(media: dict[str, Any], relation_type: str) -> dict[str, Any] | None:
     """The TV-format neighbour of a given relation type (SEQUEL / PREQUEL), ignoring
     OVAs, movies, side-stories and manga so the season chain stays on the main line."""
@@ -214,6 +221,7 @@ class AniListProvider:
             seen.add(candidate)
             media = self._search(candidate)
             if media is not None:
+                media = self._rewind_to_first_season(media, parsed.title)
                 return _to_metadata(
                     media,
                     parsed.title,
@@ -221,6 +229,31 @@ class AniListProvider:
                     self._season_counts(media),
                 )
         return None
+
+    def _rewind_to_first_season(
+        self, media: dict[str, Any], title: str
+    ) -> dict[str, Any]:
+        """The first TV season, when the search landed on a later one.
+
+        A release that names no season is the show from season 1, and one folder holds
+        one series here — later seasons live inside it. So a bare title answered by a
+        season-marked entry is the database drifting from the question, not the release.
+
+        AniList's search is fuzzy and matches across the whole chain, so the drift is
+        easy: where a season's romanisation differs from its sequel's, the sequel can be
+        the *only* hit. ("Saigo no Senjo" for season 1 against "Saigo no Senjou" for
+        season 2 — a folder spelling it the second way never reaches the first.)
+
+        Season counts already walk back here (``_walk_to_first``); this puts the title,
+        artwork, year and episode titles on the same season they describe.
+        """
+        if has_season_marker(title) or not has_season_marker(_titles(media)):
+            return media
+        first = self._walk_to_first(media)
+        if first.get("id") == media.get("id"):
+            return media
+        full = self._fetch_full(int(first["id"]))
+        return full if full is not None else media
 
     def _season_counts(self, media: dict[str, Any]) -> tuple[int, ...]:
         """Per-season episode counts along the TV SEQUEL chain, ordered from season 1.
@@ -269,7 +302,19 @@ class AniListProvider:
         return media
 
     def _search(self, title: str) -> dict[str, Any] | None:
-        payload = self._transport(_SEARCH_QUERY, {"search": title})
+        return self._first(self._transport(_SEARCH_QUERY, {"search": title}))
+
+    def _fetch_full(self, media_id: int) -> dict[str, Any] | None:
+        """One anime by id with the full field set — the search query answers an id just
+        as well, so a season we rewound to carries everything a matched one would. None
+        on any transport error, leaving the caller with the season it already had."""
+        try:
+            return self._first(self._transport(_SEARCH_QUERY, {"id": media_id}))
+        except httpx.HTTPError:
+            return None
+
+    @staticmethod
+    def _first(payload: dict[str, Any]) -> dict[str, Any] | None:
         # Page.media returns [] for no match; the singular Media query 404s instead.
         results = (payload.get("data") or {}).get("Page", {}).get("media") or []
         media: dict[str, Any] | None = results[0] if results else None

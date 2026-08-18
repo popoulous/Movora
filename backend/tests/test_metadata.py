@@ -162,6 +162,7 @@ def _season(
     sequel: int | None = None,
     prequel: int | None = None,
     extra_edges: tuple[dict[str, Any], ...] = (),
+    title: str | None = None,
 ) -> dict[str, Any]:
     edges: list[dict[str, Any]] = list(extra_edges)
     if prequel is not None:
@@ -170,7 +171,7 @@ def _season(
         edges.append({"relationType": "SEQUEL", "node": {"id": sequel, "format": "TV"}})
     return {
         "id": media_id,
-        "title": {"romaji": f"Show S{media_id}"},
+        "title": {"romaji": title or f"Show {media_id}"},
         "episodes": episodes,
         "format": "TV",
         "relations": {"edges": edges},
@@ -181,12 +182,17 @@ def _chain_transport(
     universe: dict[int, dict[str, Any]], search_id: int
 ) -> Any:
     """A transport that answers the search with ``search_id`` and id look-ups from
-    ``universe`` — so ``_season_counts`` can walk the sequel chain offline."""
+    ``universe`` — so ``_season_counts`` can walk the sequel chain offline.
+
+    Branches on the query rather than the variables, because the search query takes an
+    id too (that is how a rewound season is fetched in full)."""
 
     def transport(query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        if "id" in variables:
-            return {"data": {"Media": universe[int(variables["id"])]}}
-        return {"data": {"Page": {"media": [universe[search_id]]}}}
+        if "Page" in query:
+            media_id = variables.get("id")
+            found = universe[int(media_id)] if media_id is not None else universe[search_id]
+            return {"data": {"Page": {"media": [found]}}}
+        return {"data": {"Media": universe[int(variables["id"])]}}
 
     return transport
 
@@ -233,6 +239,51 @@ def test_anilist_stops_the_chain_at_unknown_length() -> None:
     meta = provider.fetch(ParsedFields(title="Show"))
     assert meta is not None
     assert meta.season_episode_counts == (12,)
+
+
+def test_anilist_rewinds_when_the_search_lands_on_a_later_season() -> None:
+    """A folder naming no season is season 1, so a season-marked answer is the search
+    drifting. AniList's fuzzy search can leave a sequel as the only hit when the seasons
+    are romanised differently ("Saigo no Senjo" vs "Saigo no Senjou"), which is exactly
+    how season 1 of a show ends up wearing its sequel's title, artwork and year."""
+    universe = {
+        1: _season(1, 12, sequel=2, title="Saigo no Senjo"),
+        2: _season(2, 12, prequel=1, title="Saigo no Senjou Season II"),
+    }
+    provider = AniListProvider(transport=_chain_transport(universe, search_id=2))
+
+    meta = provider.fetch(ParsedFields(title="Saigo no Senjou"))
+
+    assert meta is not None
+    assert meta.external_id == "1"
+    assert meta.title == "Saigo no Senjo"
+
+
+def test_anilist_keeps_the_season_the_folder_asked_for() -> None:
+    # The release names a season of its own, so the match is the answer to the question.
+    universe = {
+        1: _season(1, 12, sequel=2, title="Saigo no Senjo"),
+        2: _season(2, 12, prequel=1, title="Saigo no Senjou Season II"),
+    }
+    provider = AniListProvider(transport=_chain_transport(universe, search_id=2))
+
+    meta = provider.fetch(ParsedFields(title="Saigo no Senjou Season 2"))
+
+    assert meta is not None
+    assert meta.external_id == "2"
+
+
+def test_anilist_rewind_needs_a_tv_prequel() -> None:
+    # A marked title whose chain doesn't go back on TV (a sequel to an OVA, or a name
+    # that only looks marked) has nowhere to rewind to — keep the match.
+    ova = ({"relationType": "PREQUEL", "node": {"id": 9, "format": "OVA"}},)
+    universe = {2: _season(2, 12, extra_edges=ova, title="Show II")}
+    provider = AniListProvider(transport=_chain_transport(universe, search_id=2))
+
+    meta = provider.fetch(ParsedFields(title="Show"))
+
+    assert meta is not None
+    assert meta.external_id == "2"
 
 
 # --- Jikan (MyAnimeList) — the anime fallback provider -------------------------------
