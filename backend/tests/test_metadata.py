@@ -286,6 +286,100 @@ def test_anilist_rewind_needs_a_tv_prequel() -> None:
     assert meta.external_id == "2"
 
 
+def test_anilist_picks_the_candidate_that_answers_not_the_first() -> None:
+    """The engine's ranking is an opinion; the titles are the evidence. Here the
+    spin-off comes back first, and only the parent is actually named "Danmachi"."""
+    results = {
+        "data": {
+            "Page": {
+                "media": [
+                    {
+                        "id": 21676,
+                        "title": {"romaji": "Danmachi Gaiden: Sword Oratoria"},
+                        "synonyms": ["Danmachi Gaiden"],
+                    },
+                    {
+                        "id": 20920,
+                        "title": {"romaji": "Dungeon ni Deai wo Motomeru no wa..."},
+                        "synonyms": ["Danmachi"],
+                    },
+                ]
+            }
+        }
+    }
+    provider = AniListProvider(transport=lambda query, variables: results)
+
+    meta = provider.fetch(ParsedFields(title="Danmachi"))
+
+    assert meta is not None
+    assert meta.external_id == "20920"
+
+
+def test_anilist_matches_on_a_synonym() -> None:
+    # Releases are named by abbreviation far more often than by the official romanisation,
+    # so a candidate whose only matching name is a synonym still answers the question.
+    results = {
+        "data": {
+            "Page": {
+                "media": [
+                    {
+                        "id": 20920,
+                        "title": {"romaji": "Dungeon ni Deai wo Motomeru no wa..."},
+                        "synonyms": ["Danmachi"],
+                    }
+                ]
+            }
+        }
+    }
+    provider = AniListProvider(transport=lambda query, variables: results)
+
+    meta = provider.fetch(ParsedFields(title="Danmachi"))
+
+    assert meta is not None
+    assert meta.external_id == "20920"
+
+
+def test_anilist_declines_a_candidate_that_is_a_different_show() -> None:
+    # Nothing is a better answer than the wrong show: a wrong match wears the right
+    # show's poster until someone notices, while nothing at all is asked again.
+    results = {
+        "data": {
+            "Page": {
+                "media": [{"id": 1, "title": {"romaji": "Completely Different Show"}}]
+            }
+        }
+    }
+    provider = AniListProvider(transport=lambda query, variables: results)
+
+    assert provider.fetch(ParsedFields(title="Danmachi")) is None
+
+
+def test_search_only_provider_declines_an_answer_it_cannot_corroborate() -> None:
+    """The last source in the chain has nothing after it to correct the record, so its
+    guess has to hold up by name. A general catalogue asked for an anime it indexes
+    under other names offers its nearest neighbour — here the spin-off for the parent."""
+    spinoff = SeriesMetadata(
+        provider="tmdb",
+        external_id="70590",
+        title="Is It Wrong to Try to Pick Up Girls in a Dungeon? On the Side: Sword Oratoria",
+    )
+
+    class _Catalogue:
+        def fetch(self, parsed: ParsedFields) -> SeriesMetadata | None:
+            return spinoff
+
+        def with_language(self, language: str) -> "_Catalogue":
+            return self
+
+        def localize(self, external_id: str) -> SeriesLocalization | None:
+            return None
+
+    provider = SearchOnlyProvider(_Catalogue())
+
+    assert provider.fetch(ParsedFields(title="Danmachi")) is None
+    assert provider.fetch(ParsedFields(title="Sword Oratoria")) is spinoff
+
+
 # --- Jikan (MyAnimeList) — the anime fallback provider -------------------------------
 
 _MAL_RAILGUN: dict[str, Any] = {

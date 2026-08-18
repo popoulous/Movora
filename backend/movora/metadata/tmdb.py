@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from movora.domain import EpisodeMetadata, ParsedFields, SeriesLocalization, SeriesMetadata
+from movora.metadata.transport import get_json
 
 TMDB_URL = "https://api.themoviedb.org/3"
 IMAGE_URL = "https://image.tmdb.org/t/p"
@@ -21,10 +22,7 @@ Transport = Callable[[str, dict[str, str | int]], dict[str, Any]]
 
 
 def _httpx_transport(url: str, params: dict[str, str | int]) -> dict[str, Any]:
-    response = httpx.get(url, params=params, timeout=10.0)
-    response.raise_for_status()
-    data: dict[str, Any] = response.json()
-    return data
+    return get_json(lambda: httpx.get(url, params=params, timeout=10.0))
 
 
 class TmdbProvider:

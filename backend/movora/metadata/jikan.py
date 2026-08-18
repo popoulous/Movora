@@ -24,7 +24,8 @@ from movora.domain import (
     SeriesLocalization,
     SeriesMetadata,
 )
-from movora.metadata.titles import collapse_leading_particle
+from movora.metadata.titles import best_match, collapse_leading_particle
+from movora.metadata.transport import get_json
 
 JIKAN_URL = "https://api.jikan.moe/v4"
 
@@ -32,9 +33,12 @@ JIKAN_URL = "https://api.jikan.moe/v4"
 # (search + relations chain + characters + recommendations) under the limit.
 _COURTESY_DELAY_SECONDS = 0.4
 # Jikan is a shared free service and intermittently answers 429/5xx under load
-# (especially while it absorbs traffic from an AniList outage); retry briefly.
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_RETRY_DELAYS_SECONDS = (2.0, 5.0)
+# (especially while it absorbs traffic from an AniList outage), so its retries wait
+# longer than the default before trying again.
+_RETRY_BACKOFF_SECONDS = 2.0
+# Several candidates, not one: the top hit is the engine's opinion, and picking between
+# a few is what lets the titles decide.
+_SEARCH_CANDIDATES = 5
 
 Transport = Callable[[str, dict[str, object]], dict[str, Any]]  # (path, params) -> JSON
 EpisodeTransport = Callable[[int, int], dict[str, Any]]  # (mal_id, page) -> JSON
@@ -43,24 +47,18 @@ EpisodeTransport = Callable[[int, int], dict[str, Any]]  # (mal_id, page) -> JSO
 def _httpx_transport(path: str, params: dict[str, object]) -> dict[str, Any]:
     time.sleep(_COURTESY_DELAY_SECONDS)
     query = {key: str(value) for key, value in params.items()}
-    for delay in _RETRY_DELAYS_SECONDS:
-        response = httpx.get(f"{JIKAN_URL}/{path}", params=query, timeout=10.0)
-        if response.status_code not in _RETRY_STATUSES:
-            break
-        time.sleep(delay)
-    else:
-        response = httpx.get(f"{JIKAN_URL}/{path}", params=query, timeout=10.0)
-    response.raise_for_status()
-    data: dict[str, Any] = response.json()
-    return data
+    return get_json(
+        lambda: httpx.get(f"{JIKAN_URL}/{path}", params=query, timeout=10.0),
+        backoff_seconds=_RETRY_BACKOFF_SECONDS,
+    )
 
 
 def jikan_episodes_transport(mal_id: int, page: int) -> dict[str, Any]:
     url = f"{JIKAN_URL}/anime/{mal_id}/episodes"
-    response = httpx.get(url, params={"page": page}, timeout=10.0)
-    response.raise_for_status()
-    data: dict[str, Any] = response.json()
-    return data
+    return get_json(
+        lambda: httpx.get(url, params={"page": page}, timeout=10.0),
+        backoff_seconds=_RETRY_BACKOFF_SECONDS,
+    )
 
 
 def fetch_episode_titles(
@@ -105,6 +103,17 @@ def _year(anime: dict[str, Any], edge: str) -> int | None:
     prop = (anime.get("aired") or {}).get("prop") or {}
     year = (prop.get(edge) or {}).get("year")
     return int(year) if year is not None else None
+
+
+def _names(anime: dict[str, Any]) -> list[str | None]:
+    """Every name a candidate answers to, synonyms included — MAL keeps the abbreviation
+    a release folder is actually named after in ``title_synonyms``."""
+    return [
+        anime.get("title"),
+        anime.get("title_english"),
+        anime.get("title_japanese"),
+        *(anime.get("title_synonyms") or []),
+    ]
 
 
 def _to_metadata(
@@ -181,10 +190,13 @@ class JikanProvider:
         return None
 
     def _search(self, title: str) -> dict[str, Any] | None:
-        payload = self._transport("anime", {"q": title, "limit": 1})
-        results = payload.get("data") or []
-        anime: dict[str, Any] | None = results[0] if results else None
-        return anime if anime is not None and anime.get("mal_id") is not None else None
+        payload = self._transport("anime", {"q": title, "limit": _SEARCH_CANDIDATES})
+        results = [
+            anime
+            for anime in (payload.get("data") or [])
+            if anime.get("mal_id") is not None
+        ]
+        return best_match(title, results, _names)
 
     def _characters(self, mal_id: int) -> tuple[CharacterMetadata, ...]:
         try:

@@ -13,6 +13,7 @@ import httpx
 
 from movora.domain import ParsedFields, SeriesLocalization, SeriesMetadata
 from movora.interfaces import MetadataProvider
+from movora.metadata.titles import MATCH_THRESHOLD, match_score
 
 
 class FallbackProvider:
@@ -48,19 +49,27 @@ class FallbackProvider:
 
 
 class SearchOnlyProvider:
-    """A provider stripped down to title search: ``localize`` is a no-op.
+    """A provider stripped down to a title search whose answer has to hold up.
 
     Wraps a fallback whose external ids live in a different space than the chain's
-    primary (e.g. TMDB ids behind an AniList/MAL chain). Fetch still works — a fresh
-    search stores the wrapped provider's own id — but a stored foreign id is never
-    routed here, where it would resolve to an unrelated show.
+    primary (e.g. TMDB ids behind an AniList/MAL chain). Two things follow from being
+    the outsider here. ``localize`` is a no-op, so a stored foreign id is never routed
+    back to resolve an unrelated show. And a match only counts if its title answers the
+    question: a general catalogue asked about an anime it indexes under other names will
+    still offer its closest guess — TMDB hands back the spin-off when asked for the
+    parent show — and a wrong answer from the last source in the chain is worse than
+    none, because nothing after it can correct the record.
     """
 
     def __init__(self, inner: MetadataProvider) -> None:
         self._inner = inner
 
     def fetch(self, parsed: ParsedFields) -> SeriesMetadata | None:
-        return self._inner.fetch(parsed)
+        metadata = self._inner.fetch(parsed)
+        if metadata is None or not parsed.title:
+            return metadata
+        names = (metadata.title, metadata.native_title)
+        return metadata if match_score(parsed.title, names) >= MATCH_THRESHOLD else None
 
     def with_language(self, language: str) -> SearchOnlyProvider:
         return SearchOnlyProvider(self._inner.with_language(language))

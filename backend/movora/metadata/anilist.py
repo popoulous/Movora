@@ -19,17 +19,25 @@ from movora.domain import (
     SeriesMetadata,
 )
 from movora.metadata.jikan import EpisodeTransport, fetch_episode_titles, jikan_episodes_transport
-from movora.metadata.titles import collapse_leading_particle, has_season_marker
+from movora.metadata.titles import best_match, collapse_leading_particle, has_season_marker
+from movora.metadata.transport import get_json
 
 ANILIST_URL = "https://graphql.anilist.co"
 
+# Several candidates, not one: the top hit is the engine's opinion, and picking between
+# a few is what lets the titles decide. They come with the full field set rather than as
+# a cheap shortlist to be resolved in a second call — one request that succeeds beats two
+# that each get a chance to time out.
+_SEARCH_CANDIDATES = 5
+
 _SEARCH_QUERY = """
-query ($search: String, $id: Int) {
-  Page(perPage: 1) {
+query ($search: String, $id: Int, $perPage: Int) {
+  Page(perPage: $perPage) {
     media(search: $search, id: $id, type: ANIME) {
       id
       idMal
       title { romaji english native }
+      synonyms
       episodes
       seasonYear
       coverImage { large }
@@ -91,12 +99,11 @@ Transport = Callable[[str, dict[str, object]], dict[str, Any]]
 
 
 def _httpx_transport(query: str, variables: dict[str, object]) -> dict[str, Any]:
-    response = httpx.post(
-        ANILIST_URL, json={"query": query, "variables": variables}, timeout=10.0
+    return get_json(
+        lambda: httpx.post(
+            ANILIST_URL, json={"query": query, "variables": variables}, timeout=10.0
+        )
     )
-    response.raise_for_status()
-    data: dict[str, Any] = response.json()
-    return data
 
 
 def _to_metadata(
@@ -135,6 +142,18 @@ def _titles(media: dict[str, Any]) -> str:
     the same statement, and the two spellings don't always agree."""
     names = media.get("title") or {}
     return " ".join(name for name in (names.get("romaji"), names.get("english")) if name)
+
+
+def _names(media: dict[str, Any]) -> list[str | None]:
+    """Every name a candidate answers to. The synonyms matter most of all: a release
+    folder is far likelier to say "Danmachi" than the official romanisation."""
+    names = media.get("title") or {}
+    return [
+        names.get("romaji"),
+        names.get("english"),
+        names.get("native"),
+        *(media.get("synonyms") or []),
+    ]
 
 
 def _tv_relation(media: dict[str, Any], relation_type: str) -> dict[str, Any] | None:
@@ -302,20 +321,25 @@ class AniListProvider:
         return media
 
     def _search(self, title: str) -> dict[str, Any] | None:
-        return self._first(self._transport(_SEARCH_QUERY, {"search": title}))
+        payload = self._transport(
+            _SEARCH_QUERY, {"search": title, "perPage": _SEARCH_CANDIDATES}
+        )
+        return best_match(title, self._results(payload), _names)
 
     def _fetch_full(self, media_id: int) -> dict[str, Any] | None:
         """One anime by id with the full field set — the search query answers an id just
         as well, so a season we rewound to carries everything a matched one would. None
         on any transport error, leaving the caller with the season it already had."""
         try:
-            return self._first(self._transport(_SEARCH_QUERY, {"id": media_id}))
+            results = self._results(self._transport(_SEARCH_QUERY, {"id": media_id, "perPage": 1}))
         except httpx.HTTPError:
             return None
+        return results[0] if results else None
 
     @staticmethod
-    def _first(payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _results(payload: dict[str, Any]) -> list[dict[str, Any]]:
         # Page.media returns [] for no match; the singular Media query 404s instead.
-        results = (payload.get("data") or {}).get("Page", {}).get("media") or []
-        media: dict[str, Any] | None = results[0] if results else None
-        return media
+        results: list[dict[str, Any]] = (
+            (payload.get("data") or {}).get("Page", {}).get("media") or []
+        )
+        return results
