@@ -7,6 +7,7 @@ Without an API key, `fetch` returns None (film/series metadata is then a no-op).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +24,19 @@ Transport = Callable[[str, dict[str, str | int]], dict[str, Any]]
 
 def _httpx_transport(url: str, params: dict[str, str | int]) -> dict[str, Any]:
     return get_json(lambda: httpx.get(url, params=params, timeout=10.0))
+
+
+# A release group numbers the first film only once a sequel exists ("Crocodile Dundee 1"),
+# and no catalogue carries that name -- TMDB answers the search with nothing at all. The
+# bare title is the one every catalogue does carry, so it is worth a second ask. Only a
+# trailing "1" comes off: taking the number off a real sequel would land on the wrong film.
+_RETROACTIVE_FIRST = re.compile(r"\s+1\s*$")
+
+
+def _search_titles(title: str) -> list[str]:
+    """The names to ask about, likeliest first."""
+    bare = _RETROACTIVE_FIRST.sub("", title).strip()
+    return [title] if not bare or bare == title else [title, bare]
 
 
 class TmdbProvider:
@@ -46,16 +60,11 @@ class TmdbProvider:
     def fetch(self, parsed: ParsedFields) -> SeriesMetadata | None:
         if not self._api_key or not parsed.title:
             return None
-        params: dict[str, str | int] = {
-            "api_key": self._api_key,
-            "query": parsed.title,
-            "language": self._language,
-        }
-        if parsed.year is not None:
-            key = "year" if self._media_type == "movie" else "first_air_date_year"
-            params[key] = parsed.year
-        payload = self._transport(f"{TMDB_URL}/search/{self._media_type}", params)
-        results = payload.get("results") or []
+        results: list[Any] = []
+        for query in _search_titles(parsed.title):
+            results = self._search(query, parsed.year)
+            if results:
+                break
         if not results:
             return None
         item = results[0]
@@ -66,6 +75,20 @@ class TmdbProvider:
             self._episode_duration(details),
             self._episodes(item.get("id"), details),
         )
+
+    def _search(self, query: str, year: int | None) -> list[Any]:
+        """The search hits for one name, best first; an empty list when it finds nothing."""
+        params: dict[str, str | int] = {
+            "api_key": self._api_key or "",
+            "query": query,
+            "language": self._language,
+        }
+        if year is not None:
+            key = "year" if self._media_type == "movie" else "first_air_date_year"
+            params[key] = year
+        payload = self._transport(f"{TMDB_URL}/search/{self._media_type}", params)
+        results = payload.get("results")
+        return list(results) if isinstance(results, list) else []
 
     def localize(self, external_id: str) -> SeriesLocalization | None:
         """Re-fetch the matched title by id in this provider's language (extra languages).

@@ -173,3 +173,41 @@ def test_tmdb_returns_none_without_key_or_match() -> None:
 
     empty = TmdbProvider("movie", "KEY", transport=_transport({"/search/movie": {"results": []}}))
     assert empty.fetch(ParsedFields(title="Nope")) is None
+
+
+def test_tmdb_drops_a_retroactive_first_number_when_nothing_is_found() -> None:
+    """The release group named it "Crocodile Dundee 1"; no catalogue carries that name."""
+    asked: list[str] = []
+
+    def transport(url: str, params: dict[str, str | int]) -> dict[str, Any]:
+        if "/search/movie" not in url:
+            return {}
+        query = str(params["query"])
+        asked.append(query)
+        if query != "Crocodile Dundee":
+            return {"results": []}
+        hit = {"id": 8969, "title": "Crocodile Dundee", "release_date": "1986-09-26"}
+        return {"results": [hit]}
+
+    provider = TmdbProvider("movie", "KEY", transport=transport)
+    meta = provider.fetch(ParsedFields(title="Crocodile Dundee 1", year=1986))
+
+    assert isinstance(meta, SeriesMetadata)
+    assert meta.external_id == "8969"
+    assert meta.title == "Crocodile Dundee"
+    assert asked == ["Crocodile Dundee 1", "Crocodile Dundee"]
+
+
+def test_tmdb_keeps_the_number_of_a_sequel() -> None:
+    """Dropping it would answer with the first film, which is the wrong one."""
+    asked: list[str] = []
+
+    def transport(url: str, params: dict[str, str | int]) -> dict[str, Any]:
+        if "/search/movie" in url:
+            asked.append(str(params["query"]))
+        return {}
+
+    provider = TmdbProvider("movie", "KEY", transport=transport)
+
+    assert provider.fetch(ParsedFields(title="Crocodile Dundee 2", year=1988)) is None
+    assert asked == ["Crocodile Dundee 2"]
