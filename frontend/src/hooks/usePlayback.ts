@@ -131,7 +131,12 @@ export function usePlayback(id: number): UsePlaybackReturn {
   const lastSaved = useRef(0);
   const creditsSavedFor = useRef<number | null>(null); // episode whose credits-entry save went out
 
-  const [playback, setPlayback] = useState<PlaybackInfo | null>(null);
+  // The playback info together with the episode it was fetched for. A response that
+  // arrives after the user moved on belongs to the previous episode; keyed like this, it
+  // can never pass for the current one — so the old video never comes back and a position
+  // is never saved onto the wrong episode.
+  const [loaded, setLoaded] = useState<{ id: number; info: PlaybackInfo } | null>(null);
+  const playback = loaded !== null && loaded.id === id ? loaded.info : null;
   const [series, setSeries] = useState<SeriesDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [trackId, setTrackId] = useState<string | null>(null);
@@ -144,7 +149,8 @@ export function usePlayback(id: number): UsePlaybackReturn {
   const [outroLeadsToNext, setOutroLeadsToNext] = useState(true);
 
   useEffect(() => {
-    setPlayback(null);
+    let current = true; // false once the user switched episodes: late answers are dropped
+    setLoaded(null);
     setSeries(null);
     setError(null);
     setTrackId(null);
@@ -158,7 +164,8 @@ export function usePlayback(id: number): UsePlaybackReturn {
     api
       .getPlayback(id)
       .then((info) => {
-        setPlayback(info);
+        if (!current) return;
+        setLoaded({ id, info });
         // The backend auto-optimizes on play (when enabled); poll until it's ready.
         if (info.variant_status === "preparing") setNormalizing(true);
         const preferred = user?.preferred_language ?? i18n.language;
@@ -166,13 +173,17 @@ export function usePlayback(id: number): UsePlaybackReturn {
       })
       // 503 is the one failure worth naming: the share holding the file is unreachable,
       // which says nothing about the episode and everything about the storage.
-      .catch((reason: unknown) =>
+      .catch((reason: unknown) => {
+        if (!current) return;
         setError(
           reason instanceof HttpError && reason.status === 503
             ? t("storage.playbackOffline")
             : String(reason),
-        ),
-      );
+        );
+      });
+    return () => {
+      current = false;
+    };
     // Deliberately NOT keyed on the language: this effect resets playback state, so
     // re-running it would restart the video. The series fetch below carries the
     // localized episode titles, and that one is safe to redo.
@@ -209,21 +220,28 @@ export function usePlayback(id: number): UsePlaybackReturn {
 
   useEffect(() => {
     if (!normalizing) return;
+    let current = true;
     const timer = setInterval(() => {
       api
         .getPlayback(id)
         .then((info) => {
-          setPlayback(info); // live progress while optimizing
+          if (!current) return; // a poll for an episode the user already left
+          setLoaded({ id, info }); // live progress while optimizing
           if (info.variant_status !== "preparing") setNormalizing(false);
         })
         .catch(() => undefined);
     }, 4000);
-    return () => clearInterval(timer);
+    return () => {
+      current = false;
+      clearInterval(timer);
+    };
   }, [normalizing, id]);
 
   const saveProgress = (force = false): void => {
     const video = videoRef.current;
-    if (video === null || (!force && video.currentTime - lastSaved.current < 10)) return;
+    // Only a video showing THIS episode may report a position for it.
+    if (video === null || playback === null) return;
+    if (!force && video.currentTime - lastSaved.current < 10) return;
     lastSaved.current = video.currentTime;
     void api
       .recordWatch(id, {
