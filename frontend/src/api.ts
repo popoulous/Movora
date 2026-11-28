@@ -5,14 +5,23 @@ const uiLang = (): string => (i18n.language || "en").slice(0, 2);
 
 export type LibraryKind = "anime" | "movie" | "series";
 
-export interface Library {
+export interface LibraryFolder {
   id: number;
   path: string;
+  available: boolean;
+}
+
+export interface Library {
+  id: number;
+  path: string; // the primary folder
   name: string;
   kind: LibraryKind;
   series_count: number;
-  // False when the library's storage isn't reachable (an unmounted share, a NAS that is
-  // off). Everything still lists from the database; playback is what breaks.
+  // Further folders the library spans (e.g. the same kind of content on a second disk).
+  extra_folders: LibraryFolder[];
+  primary_available: boolean; // the primary folder alone
+  // False when any of the library's folders isn't reachable (an unmounted share, a NAS
+  // that is off). Everything still lists from the database; playback is what breaks.
   available: boolean;
 }
 
@@ -276,6 +285,15 @@ function checkOk(response: Response): void {
   }
 }
 
+/** Removing a library folder would also drop episodes whose original was deleted on
+ *  purpose, so Movora's own copy is all that is left; the caller has to confirm. */
+export class LocalCopiesError extends Error {
+  constructor(readonly count: number) {
+    super(`${count} local-only copies`);
+    this.name = "LocalCopiesError";
+  }
+}
+
 async function asJson<T>(response: Response): Promise<T> {
   checkOk(response);
   return (await response.json()) as T;
@@ -376,6 +394,29 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }).then(asJson<Library>),
+  addLibraryFolder: (id: number, path: string): Promise<Library> =>
+    fetch(`/api/libraries/${id}/folders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    }).then(asJson<Library>),
+  removeLibraryFolder: async (
+    id: number,
+    folderId: number,
+    confirmLocalCopies = false,
+  ): Promise<Library> => {
+    const query = confirmLocalCopies ? "?confirm_local_copies=true" : "";
+    const response = await fetch(`/api/libraries/${id}/folders/${folderId}${query}`, {
+      method: "DELETE",
+    });
+    if (response.status === 409) {
+      const body = (await response.json()) as { detail?: { code?: string; count?: number } };
+      if (body.detail?.code === "local_copies") {
+        throw new LocalCopiesError(body.detail.count ?? 0);
+      }
+    }
+    return asJson<Library>(response);
+  },
   deleteLibrary: (id: number): Promise<void> =>
     fetch(`/api/libraries/${id}`, { method: "DELETE" }).then((response) => {
       if (!response.ok) {

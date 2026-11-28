@@ -224,6 +224,7 @@ export function LibraryPage(): JSX.Element {
             setEditing(false);
             reload();
           }}
+          onFoldersChanged={reload}
           onDeleted={() => {
             setEditing(false);
             reload();
