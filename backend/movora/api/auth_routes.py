@@ -140,7 +140,8 @@ def me(user: CurrentUserDep) -> User:
 def update_preferences(
     payload: PreferencesUpdate, user: CurrentUserDep, session: SessionDep
 ) -> User:
-    if payload.preferred_language is not None:
+    # A field left out keeps its value; an explicit null ("Automatic" in the UI) clears it.
+    if "preferred_language" in payload.model_fields_set:
         user.preferred_language = payload.preferred_language or None
     session.commit()
     return user

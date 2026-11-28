@@ -159,3 +159,19 @@ def test_library_access_is_granted_per_user(tmp_path: Path) -> None:
     assert [lib["id"] for lib in client.get("/api/libraries").json()] == [library_id]
     assert len(client.get("/api/search", params={"q": "show"}).json()) == 1
     assert client.get(f"/api/libraries/{library_id}/series").status_code == 200
+
+
+def test_subtitle_language_can_be_reset_to_automatic(tmp_path: Path) -> None:
+    """"Automatic" sends an explicit null: it must clear the choice, while a request that
+    leaves the field out keeps it."""
+    client = _gated_client(tmp_path)
+    client.post("/api/auth/setup", json={"username": "admin", "password": "pw"})
+
+    assert client.patch("/api/auth/me/preferences", json={"preferred_language": "hu"}).json()[
+        "preferred_language"
+    ] == "hu"
+    assert client.patch("/api/auth/me/preferences", json={}).json()["preferred_language"] == "hu"
+    reset = client.patch("/api/auth/me/preferences", json={"preferred_language": None})
+    assert reset.status_code == 200
+    assert reset.json()["preferred_language"] is None
+    assert client.get("/api/auth/me").json()["preferred_language"] is None
