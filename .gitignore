@@ -252,3 +252,6 @@ node_modules/
 /dev-frontend.bat
 /reset-db.bat
 /dev-frontend_prev.bat
+
+# Machine-local Docker Compose additions (e.g. extra media mounts)
+compose.override.yaml

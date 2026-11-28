@@ -159,17 +159,32 @@ class LibraryUpdate(BaseModel):
     kind: LibraryKind | None = None
 
 
-class LibraryRead(BaseModel):
+class LibraryFolderCreate(BaseModel):
+    path: str
+
+
+class LibraryFolderRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     path: str
+    available: bool = True
+
+
+class LibraryRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    path: str  # the primary folder
     name: str
     kind: LibraryKind
     series_count: int = 0
-    # False when the library's storage can't be reached (an unmounted share, a NAS that
-    # is off). The content is still listed from the database; playback is what breaks,
-    # so the clients warn instead of failing with a bare error.
+    # Further folders the library spans (e.g. the same kind of content on a second disk).
+    extra_folders: list[LibraryFolderRead] = []
+    primary_available: bool = True  # the primary folder alone
+    # False when any of the library's folders can't be reached (an unmounted share, a NAS
+    # that is off). The content is still listed from the database; playback is what
+    # breaks, so the clients warn instead of failing with a bare error.
     available: bool = True
 
 

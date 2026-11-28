@@ -27,10 +27,33 @@ def media_file_artifact_paths(media_file: MediaFile, data_dir: Path) -> list[Pat
     if media_file.normalized_path:
         paths.append(Path(media_file.normalized_path))
     paths.extend(Path(v.path) for v in media_file.variants if v.path)  # device variants
-    episode = media_file.episode
-    if episode is not None and episode.thumbnail_path:
-        paths.append(Path(episode.thumbnail_path))
+    # The episode's thumbnail is NOT listed here: it is shared by every file of the episode
+    # (it's named after whichever file produced it, ``thumbnails/<id>.jpg`` above), so
+    # removing one duplicate must not take the image the remaining file still shows.
     return paths
+
+
+def release_episode_thumbnail(media_file: MediaFile) -> None:
+    """Before ``media_file`` goes: if its episode's thumbnail was made from this file,
+    unlink the reference so the thumbnail task regenerates it from a remaining file (the
+    image itself is this file's own ``<id>.jpg``, deleted with its other artifacts)."""
+    episode = media_file.episode
+    if (
+        episode is not None
+        and episode.thumbnail_path
+        and Path(episode.thumbnail_path).name == f"{media_file.id}.jpg"
+    ):
+        episode.thumbnail_path = None
+
+
+def has_local_copy(media_file: MediaFile) -> bool:
+    """True when the original was sent to the trash (``delete_original``) and Movora's own
+    playable copy is the only one left — such a record must never be pruned as missing."""
+    if not media_file.original_deleted:
+        return False
+    if media_file.normalized_path and Path(media_file.normalized_path).is_file():
+        return True
+    return any(variant.path and Path(variant.path).is_file() for variant in media_file.variants)
 
 
 def assets_dir(media_file_id: int, data_dir: Path) -> Path:
@@ -45,6 +68,7 @@ def unlink_paths(paths: list[Path]) -> None:
 
 def remove_media_file_artifacts(media_file: MediaFile, data_dir: Path) -> None:
     """Delete every generated file for a media file (row still attached)."""
+    release_episode_thumbnail(media_file)
     unlink_paths(media_file_artifact_paths(media_file, data_dir))
     with contextlib.suppress(OSError):
         shutil.rmtree(assets_dir(media_file.id, data_dir), ignore_errors=True)

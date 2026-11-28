@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import JSON, Column, ForeignKey, Table, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -40,9 +41,14 @@ class Library(Base):
     __tablename__ = "library"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    # The library's first folder. More can be added (``extra_folders``) so one library can
+    # span several disks; this one stays the primary and can't be removed on its own.
     path: Mapped[str] = mapped_column(unique=True)
     name: Mapped[str]
     kind: Mapped[LibraryKind]
+    # Set when the folder list changed (or a rescan was asked for) while a scan may already
+    # be running with the old list; the scan task consumes it and runs once more.
+    rescan_requested: Mapped[bool] = mapped_column(default=False)
 
     series: Mapped[list[Series]] = relationship(
         back_populates="library", cascade="all, delete-orphan"
@@ -50,10 +56,32 @@ class Library(Base):
     tasks: Mapped[list[Task]] = relationship(
         back_populates="library", cascade="all, delete-orphan"
     )
+    extra_folders: Mapped[list[LibraryFolder]] = relationship(
+        back_populates="library",
+        cascade="all, delete-orphan",
+        order_by="LibraryFolder.id",
+    )
 
     @property
     def series_count(self) -> int:
         return len(self.series)
+
+    @property
+    def roots(self) -> list[Path]:
+        """Every folder the library is made of: the primary first, then the extras."""
+        return [Path(self.path), *(Path(folder.path) for folder in self.extra_folders)]
+
+
+class LibraryFolder(Base):
+    """An additional folder of a library (e.g. the same kind of content on a second disk)."""
+
+    __tablename__ = "library_folder"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    library_id: Mapped[int] = mapped_column(ForeignKey("library.id", ondelete="CASCADE"))
+    path: Mapped[str] = mapped_column(unique=True)
+
+    library: Mapped[Library] = relationship(back_populates="extra_folders")
 
 
 class Series(Base):

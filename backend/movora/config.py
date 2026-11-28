@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     # app). Comma-separated, "*" allows any. The web UI is same-origin and unaffected;
     # every /api route still requires auth, so this never bypasses authentication.
     cors_origins: str = "*"
+    # Shares the library folders must sit on, as "<mount point>=<fs type>" pairs, e.g.
+    # "/media=cifs,/nas2/share=cifs". A folder under one counts as reachable only while
+    # that exact mount is in place, so a share that came off can never look like an
+    # emptied library (and get its entries pruned). Empty = folders just have to list.
+    required_mounts: str = ""  # MOVORA_REQUIRED_MOUNTS
 
     @model_validator(mode="after")
     def _derive_data_dir(self) -> Settings:

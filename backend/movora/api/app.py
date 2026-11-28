@@ -33,11 +33,13 @@ from movora.metadata import (
 from movora.normalize import (
     clean_partials,
     dedupe_tasks,
+    enqueue_requested_scans,
     enqueue_scan_all,
     requeue_interrupted,
     start_rescan_timer,
     start_workers,
 )
+from movora.storage import configure_required_mounts, parse_required_mounts
 
 
 def _setup_file_logging(settings: Settings) -> None:
@@ -96,6 +98,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with app.state.session_factory() as session:
             dedupe_tasks(session)  # clean up any duplicate tasks first
             requeue_interrupted(session)
+            # A rescan asked for (a library folder added/removed) right before the process
+            # stopped would otherwise wait for a manual scan when AUTO_SCAN is off.
+            enqueue_requested_scans(session)
             if settings_store.get_bool(session, settings_store.AUTO_SCAN):
                 enqueue_scan_all(session)  # catch content added/removed while we were off
         start_workers(app.state.session_factory, normalized_dir, app.state.metadata_provider)
@@ -131,6 +136,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db_path.parent.mkdir(parents=True, exist_ok=True)  # ensure the data dir exists
     engine = create_db_engine(db_path)
     init_db(engine)
+    # Which shares the library folders must sit on (MOVORA_REQUIRED_MOUNTS); without it a
+    # folder only has to list. See movora.storage.
+    configure_required_mounts(parse_required_mounts(settings.required_mounts))
     app.state.session_factory = create_session_factory(engine)
     # The library kind picks the provider: anime -> AniList (Jikan/MAL, then TMDB when
     # the anime sources are unreachable), film/series -> TMDB. The TMDB tier is

@@ -89,6 +89,9 @@ LAN, code pairing and the same capability-aware playback as the other clients.
 - **Multiple clients + pairing** — web, webOS and Android. TV/mobile apps auto-discover
   the server on the LAN and pair with a **6-digit code** approved in the web Settings.
 - **Multi-user + RBAC** — login gate, admin/viewer roles, and **per-user library access**.
+- **Libraries that span several folders** — e.g. the same anime collection on two disks
+  shows up as one library. Each folder is checked on its own: one whose disk is offline
+  keeps its entries and watch history untouched while the others scan as usual.
 - **Responsive UI** — a collapsible sidebar that becomes a drawer on mobile, plus a
   dedicated 10-foot TV mode in the browser.
 
@@ -101,7 +104,8 @@ docker compose up --build     # http://localhost:8000
 
 On first run, open the app and create the **admin account** (one-time setup).
 Add a library with the **+** button, point it at a media folder, and Movora scans,
-fetches metadata and (optionally) normalizes them in the background.
+fetches metadata and (optionally) normalizes them in the background. More folders (another
+disk, another share) can be added to a library later in its settings.
 
 **Intel GPU (Quick Sync)?** The image ships the QSV driver. Uncomment the
 `devices: /dev/dri` block in `compose.yaml` and the encoder auto-detection picks
@@ -120,6 +124,10 @@ Settings are environment variables prefixed with `MOVORA_` (see `.env.example`):
   key for film/series metadata (anime works without it).
 - `MOVORA_COOKIE_SECURE` — set to `true` when serving over HTTPS (see below).
 - `MOVORA_SESSION_TTL_SECONDS` — session lifetime (default: 1 209 600 = 14 days).
+- `MOVORA_REQUIRED_MOUNTS` — the network shares the media must sit on, e.g.
+  `/media=cifs`. Recommended when the media lives on a NAS: a library folder then counts
+  as reachable only while that mount is really there, so a share that came off never
+  reads as an emptied library.
 - `MOVORA_CORS_ORIGINS`, `MOVORA_MEDIA` — see `.env.example`.
 
 ### Safe remote access

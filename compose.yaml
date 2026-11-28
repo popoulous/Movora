@@ -28,6 +28,9 @@ services:
       MOVORA_TMDB_API_KEY: ${MOVORA_TMDB_API_KEY:-}
       # Optional: keeps a side-loaded webOS TV client installed (see movora.devmode).
       MOVORA_WEBOS_DEV_TOKEN: ${MOVORA_WEBOS_DEV_TOKEN:-}
+      # Optional: the network shares the media must sit on, e.g. "/media=cifs" (see
+      # .env.example) — guards against pruning a library whose share came off.
+      MOVORA_REQUIRED_MOUNTS: ${MOVORA_REQUIRED_MOUNTS:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

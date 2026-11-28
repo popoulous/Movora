@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from send2trash import send2trash
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -764,25 +764,44 @@ def start_rescan_timer(
 def run_worker(
     session_factory: sessionmaker[Session], output_dir: Path, registry: MetadataRegistry
 ) -> None:
-    """Drain every pending task serially, highest priority first."""
-    if not _worker_lock.acquire(blocking=False):
-        return  # already draining
+    """Drain every pending task serially, highest priority first.
+
+    The hand-over when the queue runs dry is the delicate part: a caller that queues a
+    task and starts a worker while this one has just found the queue empty, but still
+    holds the lock, is turned away — and this one would then exit, leaving the task
+    PENDING with no worker. So after releasing the lock the queue is checked once more:
+    a caller always commits its task before trying the lock, so that look sees it.
+    """
     # output_dir is .../normalized; its parent is the data dir holding variants/assets.
     configure_disk_cache(output_dir.parent / "fingerprints")
-    try:
-        while True:
-            with session_factory() as session:
-                task = session.scalars(
-                    select(Task)
-                    .where(Task.status == JobStatus.PENDING)
-                    .order_by(Task.priority, Task.id)
-                ).first()
-                if task is None:
-                    return
-                task_id = task.id
-            _process_task(session_factory, task_id, output_dir, registry)
-    finally:
-        _worker_lock.release()
+    while True:
+        if not _worker_lock.acquire(blocking=False):
+            return  # already draining; that worker re-checks after it lets go
+        try:
+            _drain(session_factory, output_dir, registry)
+        finally:
+            _worker_lock.release()
+        if _next_pending_task_id(session_factory) is None:
+            return
+
+
+def _drain(
+    session_factory: sessionmaker[Session], output_dir: Path, registry: MetadataRegistry
+) -> None:
+    while True:
+        task_id = _next_pending_task_id(session_factory)
+        if task_id is None:
+            return
+        _process_task(session_factory, task_id, output_dir, registry)
+
+
+def _next_pending_task_id(session_factory: sessionmaker[Session]) -> int | None:
+    with session_factory() as session:
+        return session.scalars(
+            select(Task.id)
+            .where(Task.status == JobStatus.PENDING)
+            .order_by(Task.priority, Task.id)
+        ).first()
 
 
 def _spawn(target: Callable[..., None], *args: object) -> None:
@@ -834,6 +853,16 @@ def _process_task(
             else:
                 task.status = JobStatus.FAILED
                 task.finished_at = datetime.now(timezone.utc)
+            if (
+                task.type == TaskType.SCAN
+                and task.library_id is not None
+                and _consume_rescan_request(session, task.library_id)
+                and task.status == JobStatus.FAILED
+            ):
+                # A rescan was asked for meanwhile (e.g. a folder was added): it is a new
+                # request, not another retry of this failure, so it gets a fresh run.
+                _reset(task)
+                task.attempts = 0
             with contextlib.suppress(Exception):
                 session.commit()
 
@@ -991,6 +1020,10 @@ def _run_scan_task(session: Session, task: Task, output_dir: Path) -> None:
     if library is None:
         _finish(session, task, message="library gone")
         return
+    # A request that arrived before this run starts is served by it — the folder list is
+    # read fresh inside scan_library — so clear the flag in the same commit that marks the
+    # task RUNNING. One raised while it runs sets it again and is picked up at the end.
+    _consume_rescan_request(session, library.id)
     _start(session, task)
     # output_dir is .../normalized; its parent is the data dir holding variants/assets/thumbs.
     new_ids = scan_library(
@@ -1006,7 +1039,50 @@ def _run_scan_task(session: Session, task: Task, output_dir: Path) -> None:
         enqueue_intro(session, library.id)
     if new_ids and settings_store.get_bool(session, settings_store.AUTO_NORMALIZE):
         enqueue_normalize(session, new_ids)
-    _finish(session, task, message=f"{len(new_ids)} added")
+    _finish_scan(session, task, message=f"{len(new_ids)} added")
+
+
+def _finish_scan(session: Session, task: Task, *, message: str) -> None:
+    """Close a scan run — or, if a rescan was requested while it ran, put it straight
+    back in the queue. Consuming the flag and setting the task's state happen in one
+    commit, so there is no moment where the request is gone but nothing is queued."""
+    library_id = task.library_id
+    if library_id is not None and _consume_rescan_request(session, library_id):
+        _reset(task)
+        task.attempts = 0
+        task.pid = None
+        session.commit()
+        return
+    _finish(session, task, message=message)
+
+
+def _consume_rescan_request(session: Session, library_id: int) -> bool:
+    """Atomically clear the library's rescan request; True if one was pending. Plain SQL
+    on purpose: the session's Library object may hold a stale value (no expire on
+    commit), and the conditional UPDATE is what makes the hand-over race-free. Does not
+    commit — the caller commits it together with the task's new state."""
+    result = session.execute(
+        update(Library)
+        .where(Library.id == library_id, Library.rescan_requested.is_(True))
+        .values(rescan_requested=False)
+        .execution_options(synchronize_session=False)
+    )
+    return bool(getattr(result, "rowcount", 0))
+
+
+def enqueue_requested_scans(session: Session) -> int:
+    """On startup: queue a scan for every library whose rescan request was saved but never
+    queued (the process stopped in between). Independent of AUTO_SCAN — it is an explicit
+    request, not a periodic rescan. Returns how many were queued."""
+    library_ids = list(
+        session.scalars(select(Library.id).where(Library.rescan_requested.is_(True)))
+    )
+    queued = 0
+    for library_id in library_ids:
+        if not _has_active_library_task(session, library_id, TaskType.SCAN):
+            enqueue_scan(session, library_id)
+            queued += 1
+    return queued
 
 
 def _run_metadata_task(session: Session, task: Task, registry: MetadataRegistry) -> None:

@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +17,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from movora import settings_store
@@ -31,6 +34,7 @@ from movora.api.schemas import (
     HomeSeries,
     HomeStats,
     LibraryCreate,
+    LibraryFolderCreate,
     LibraryRead,
     LibraryUpdate,
     PlaybackInfo,
@@ -47,7 +51,13 @@ from movora.api.schemas import (
     TaskRead,
     WatchStateUpdate,
 )
-from movora.artifacts import assets_dir, media_file_artifact_paths, unlink_paths
+from movora.artifacts import (
+    assets_dir,
+    has_local_copy,
+    media_file_artifact_paths,
+    release_episode_thumbnail,
+    unlink_paths,
+)
 from movora.audio import audio_tracks, select_audio_file
 from movora.compat import (
     PlaybackSource,
@@ -61,6 +71,7 @@ from movora.db.models import (
     Episode,
     JobStatus,
     Library,
+    LibraryFolder,
     LibraryKind,
     MediaFile,
     Season,
@@ -87,7 +98,8 @@ from movora.normalize import (
     start_workers,
     transcode_pids,
 )
-from movora.storage import storage_available
+from movora.scanner import prune_empty
+from movora.storage import root_available, root_for
 from movora.subtitles import (
     SoftAssOrSrtResolver,
     discover_fonts_cached,
@@ -127,11 +139,12 @@ def create_library(
     background: BackgroundTasks,
     admin: AdminDep,
 ) -> LibraryRead:
-    if session.scalar(select(Library).where(Library.path == payload.path)) is not None:
-        raise HTTPException(status_code=409, detail="a library with this path already exists")
-    library = Library(path=payload.path, name=payload.name, kind=payload.kind)
-    session.add(library)
-    session.commit()
+    path = _normalize_folder(payload.path)
+    with _library_paths_lock:
+        _reject_conflict(session, path)
+        library = Library(path=str(path), name=payload.name, kind=payload.kind)
+        session.add(library)
+        _commit_folder_change(session)
     session.refresh(library)
     # Automation-first: a SCAN task chains metadata + normalization right after adding.
     enqueue_scan(session, library.id)
@@ -140,10 +153,55 @@ def create_library(
 
 
 def _library_read(library: Library) -> LibraryRead:
-    """A library plus whether its storage answers right now (see movora.storage)."""
+    """A library plus whether its folders answer right now (see movora.storage)."""
     read = LibraryRead.model_validate(library)
-    read.available = storage_available(Path(library.path))
+    for folder in read.extra_folders:
+        folder.available = root_available(Path(folder.path))
+    read.primary_available = root_available(Path(library.path))
+    read.available = read.primary_available and all(
+        folder.available for folder in read.extra_folders
+    )
     return read
+
+
+# Checking a new folder against every existing one and saving it must not interleave
+# with another such request (one uvicorn process; the unique index backs up exact dupes).
+_library_paths_lock = threading.Lock()
+
+
+def _normalize_folder(raw: str) -> Path:
+    """One spelling per folder: absolute, no ``..``, symlinks resolved. A mount point
+    itself is refused: when its share comes off, the bare directory left behind still
+    lists, so an emptied mount would read as an emptied library; a folder *inside* the
+    share disappears with it instead."""
+    path = Path(raw).expanduser().resolve()
+    if os.path.ismount(path):
+        raise HTTPException(
+            status_code=400,
+            detail="choose a folder inside the share, not the mount point itself",
+        )
+    return path
+
+
+def _reject_conflict(session: Session, path: Path) -> None:
+    """409 when ``path`` is, contains, or sits inside a folder of any library: one file
+    indexed under two folders would be claimed by both (media_file.path is unique)."""
+    existing = [
+        *session.scalars(select(Library.path)),
+        *session.scalars(select(LibraryFolder.path)),
+    ]
+    for raw in existing:
+        other = Path(os.path.normpath(raw))
+        if path == other or path.is_relative_to(other) or other.is_relative_to(path):
+            raise HTTPException(status_code=409, detail=f"overlaps the library folder {raw}")
+
+
+def _commit_folder_change(session: Session) -> None:
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="this folder is already in use") from exc
 
 
 @router.get("/libraries", response_model=list[LibraryRead])
@@ -169,6 +227,97 @@ def update_library(
     session.commit()
     session.refresh(library)
     return _library_read(library)
+
+
+@router.post("/libraries/{library_id}/folders", response_model=LibraryRead, status_code=201)
+def add_library_folder(
+    library_id: int,
+    payload: LibraryFolderCreate,
+    session: SessionDep,
+    request: Request,
+    background: BackgroundTasks,
+    admin: AdminDep,
+) -> LibraryRead:
+    library = session.get(Library, library_id)
+    if library is None:
+        raise HTTPException(status_code=404, detail="library not found")
+    path = _normalize_folder(payload.path)
+    if not root_available(path):
+        raise HTTPException(status_code=400, detail="folder not reachable")
+    with _library_paths_lock:
+        _reject_conflict(session, path)
+        session.add(LibraryFolder(library_id=library.id, path=str(path)))
+        # Saved with the folder, so a scan already running with the old list runs again.
+        library.rescan_requested = True
+        _commit_folder_change(session)
+    enqueue_scan(session, library.id)
+    _run_worker(request, background)
+    session.refresh(library)
+    return _library_read(library)
+
+
+@router.delete("/libraries/{library_id}/folders/{folder_id}", response_model=LibraryRead)
+def remove_library_folder(
+    library_id: int,
+    folder_id: int,
+    session: SessionDep,
+    request: Request,
+    background: BackgroundTasks,
+    admin: AdminDep,
+    confirm_local_copies: bool = False,
+) -> LibraryRead:
+    """Take a folder out of the library and drop what was indexed from it, right away and
+    whatever state its disk is in (the originals are untouched). Episodes whose original
+    was deliberately deleted live on only as Movora's own copy; dropping those needs
+    ``confirm_local_copies``, otherwise the answer is 409 with how many there are."""
+    folder = session.get(LibraryFolder, folder_id)
+    if folder is None or folder.library_id != library_id:
+        raise HTTPException(status_code=404, detail="folder not found")
+    library = folder.library
+    root = Path(folder.path)
+    affected = [
+        media_file
+        for media_file in session.scalars(
+            select(MediaFile)
+            .join(Episode)
+            .join(Season)
+            .join(Series)
+            .where(Series.library_id == library_id)
+        )
+        if root_for(Path(media_file.path), [root]) is not None
+    ]
+    local_only = sum(1 for media_file in affected if has_local_copy(media_file))
+    if local_only and not confirm_local_copies:
+        raise HTTPException(status_code=409, detail={"code": "local_copies", "count": local_only})
+    data_dir = request.app.state.settings.data_dir
+    media_file_ids = {media_file.id for media_file in affected}
+    # Same order as a library delete: gather paths while the rows are attached, delete the
+    # rows and commit, stop the transcodes, and only then remove the files.
+    artifacts: list[Path] = []
+    asset_dirs: list[Path] = []
+    for media_file in affected:
+        artifacts.extend(media_file_artifact_paths(media_file, data_dir))
+        asset_dirs.append(assets_dir(media_file.id, data_dir))
+        release_episode_thumbnail(media_file)
+    pids = transcode_pids(session, media_file_ids)
+    for media_file in affected:
+        session.delete(media_file)
+    session.delete(folder)
+    library.rescan_requested = True
+    session.flush()
+    prune_empty(session, library_id)
+    session.commit()
+    cancel_transcodes(media_file_ids, pids)
+    unlink_paths(artifacts)
+    for directory in asset_dirs:
+        shutil.rmtree(directory, ignore_errors=True)
+    enqueue_scan(session, library_id)
+    _run_worker(request, background)
+    refreshed = session.get(Library, library_id)
+    if refreshed is None:
+        raise HTTPException(status_code=404, detail="library not found")
+    session.refresh(refreshed)
+    return _library_read(refreshed)
 
 
 @router.delete("/libraries/{library_id}", status_code=204)
@@ -197,6 +346,9 @@ def delete_library(
     for media_file in media_files:
         artifacts.extend(media_file_artifact_paths(media_file, data_dir))
         asset_dirs.append(assets_dir(media_file.id, data_dir))
+        # Every episode goes, so its (shared) thumbnail goes too.
+        if media_file.episode.thumbnail_path:
+            artifacts.append(Path(media_file.episode.thumbnail_path))
     pids = transcode_pids(session, media_file_ids)  # read pids before deleting the tasks
     session.delete(library)  # cascade-delete rows FIRST so the worker won't retry
     session.commit()
@@ -613,7 +765,9 @@ def episode_playback(
     # only fires when nothing local can stand in for it.
     missing = not Path(media_file.path).is_file()
     if missing and media_file.normalized_path is None and not media_file.variants:
-        if not storage_available(Path(series.library.path)):
+        library = series.library
+        root = root_for(Path(media_file.path), library.roots) or Path(library.path)
+        if not root_available(root):
             raise HTTPException(status_code=503, detail="library storage unavailable")
         raise HTTPException(status_code=404, detail="media file missing")
     source = _playback_source(session, media_file, device)
