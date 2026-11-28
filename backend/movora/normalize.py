@@ -839,16 +839,26 @@ def _requeue_orphans(session_factory: sessionmaker[Session]) -> None:
     """Holding the worker lock, no task can be running: there is one worker. Any RUNNING
     row is left over from a run that could not record its end — the database turned
     read-only mid-save, say — so it goes back in the queue now, not only at the next
-    restart. Its run token is cleared, so a late save from that run can't land."""
-    with session_factory() as session:
-        session.execute(
-            update(Task)
-            .where(Task.status == JobStatus.RUNNING)
-            .values(status=JobStatus.PENDING, run_token=None, progress=0, pid=None,
-                    eta_seconds=None)
-            .execution_options(synchronize_session=False)
-        )
-        session.commit()
+    restart. Its run token is cleared, so a late save from that run can't land. A lock
+    held by another writer is waited out (like a claim); any other error stops the worker."""
+    delay = 0.25
+    while True:
+        try:
+            with session_factory() as session:
+                session.execute(
+                    update(Task)
+                    .where(Task.status == JobStatus.RUNNING)
+                    .values(status=JobStatus.PENDING, run_token=None, progress=0, pid=None,
+                            eta_seconds=None)
+                    .execution_options(synchronize_session=False)
+                )
+                session.commit()
+                return
+        except OperationalError as exc:
+            if not _is_busy(exc):
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
 
 
 def _drain(

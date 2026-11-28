@@ -1106,3 +1106,21 @@ def test_an_orphaned_running_task_is_picked_up_again_without_a_restart(
     )
     normalize_module.run_worker(factory, tmp_path / "data" / "normalized", None)  # type: ignore[arg-type]
     assert _status(factory, task_id) == JobStatus.DONE
+
+
+def test_requeueing_orphans_waits_out_a_lock_instead_of_stopping_the_worker(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> None:
+    library_id = _library(factory, tmp_path / "lib")
+    task_id = _task(
+        factory,
+        type=TaskType.THUMBNAIL,
+        library_id=library_id,
+        status=JobStatus.RUNNING,
+        run_token="an-earlier-run",
+    )
+    other = HeldLock(tmp_path / "lock.db")
+    other.take()  # a request is writing just as the worker starts
+    other.release_after(1.0)
+    normalize_module.run_worker(factory, tmp_path / "data" / "normalized", None)  # type: ignore[arg-type]
+    assert _status(factory, task_id) == JobStatus.DONE
