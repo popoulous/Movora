@@ -162,6 +162,28 @@ def test_watched_fraction_covers_markerless_episodes() -> None:
         assert late.watched is True
 
 
+def test_a_known_credits_start_overrides_the_fraction() -> None:
+    """With the credits' start known, 92% of the runtime is no proof of the end: a 1000 s
+    episode whose credits start at 980 s is not watched at 930 s."""
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    with create_session_factory(engine)() as session:
+        _, episodes = _series_with_episodes(session, 1)
+        episodes[0].outro_start = 980.0
+        session.commit()
+        user = current_user(session)
+
+        state = record_watch(
+            session, user, episodes[0].id, position_seconds=930.0, duration_seconds=1000.0
+        )
+        assert state.watched is False
+
+        state = record_watch(
+            session, user, episodes[0].id, position_seconds=980.0, duration_seconds=1000.0
+        )
+        assert state.watched is True
+
+
 def test_explicit_watched_flag_wins_over_the_credits_rule() -> None:
     engine = create_db_engine(":memory:")
     init_db(engine)

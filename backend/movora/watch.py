@@ -60,8 +60,11 @@ def record_watch(
             reached_credits = (
                 outro is not None and position_seconds >= outro - _CREDITS_TOLERANCE_S
             )
+            # The runtime fraction stands in for a missing marker only: with the credits'
+            # start known, 92% of a long episode can still be well before them.
             reached_fraction = (
-                duration_seconds is not None
+                outro is None
+                and duration_seconds is not None
                 and duration_seconds > 0
                 and position_seconds >= duration_seconds * _WATCHED_FRACTION
             )
