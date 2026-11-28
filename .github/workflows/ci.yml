@@ -26,7 +26,8 @@ jobs:
         run: pytest
 
   frontend:
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04, where Playwright can't install Chromium yet.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: frontend
