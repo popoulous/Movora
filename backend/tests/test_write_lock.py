@@ -1088,3 +1088,21 @@ def test_a_database_that_rejects_writes_stops_the_worker_instead_of_spinning(
     assert not worker.is_alive()
     assert _status(factory, task_id) == JobStatus.PENDING
     read_only.dispose()
+
+
+def test_an_orphaned_running_task_is_picked_up_again_without_a_restart(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> None:
+    """A run that could not record its end (the database refused writes mid-save) leaves
+    its task RUNNING. With one worker, a worker taking the lock knows no task is running,
+    so it puts such a row back in the queue — and a late save from the old run can't land."""
+    library_id = _library(factory, tmp_path / "lib")
+    task_id = _task(
+        factory,
+        type=TaskType.THUMBNAIL,
+        library_id=library_id,
+        status=JobStatus.RUNNING,
+        run_token="an-earlier-run",
+    )
+    normalize_module.run_worker(factory, tmp_path / "data" / "normalized", None)  # type: ignore[arg-type]
+    assert _status(factory, task_id) == JobStatus.DONE

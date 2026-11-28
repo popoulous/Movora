@@ -822,6 +822,7 @@ def run_worker(
         if not _worker_lock.acquire(blocking=False):
             return  # already draining; that worker re-checks after it lets go
         try:
+            _requeue_orphans(session_factory)
             _drain(session_factory, output_dir, registry)
         except OperationalError:
             # Not a lock (those are waited out): the database can't take writes at all.
@@ -832,6 +833,22 @@ def run_worker(
             _worker_lock.release()
         if _next_pending_task_id(session_factory) is None:
             return
+
+
+def _requeue_orphans(session_factory: sessionmaker[Session]) -> None:
+    """Holding the worker lock, no task can be running: there is one worker. Any RUNNING
+    row is left over from a run that could not record its end — the database turned
+    read-only mid-save, say — so it goes back in the queue now, not only at the next
+    restart. Its run token is cleared, so a late save from that run can't land."""
+    with session_factory() as session:
+        session.execute(
+            update(Task)
+            .where(Task.status == JobStatus.RUNNING)
+            .values(status=JobStatus.PENDING, run_token=None, progress=0, pid=None,
+                    eta_seconds=None)
+            .execution_options(synchronize_session=False)
+        )
+        session.commit()
 
 
 def _drain(
