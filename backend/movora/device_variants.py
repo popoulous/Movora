@@ -20,7 +20,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from movora import settings_store
-from movora.compat import SourceStreams, parse_capabilities, select_source, source_streams
+from movora.compat import (
+    SourceStreams,
+    parse_capabilities,
+    save_source_streams,
+    select_source,
+    source_streams,
+)
 from movora.db.models import Device, Episode, JobStatus, MediaFile, Series, Task, TaskType
 from movora.device_planner import variant_target
 from movora.domain import CapabilityProfile
@@ -92,17 +98,19 @@ def _ensure_one(
     path = Path(media_file.path)
     if not path.is_file():
         return False
-    probe = probe_media(path) or {}
+    probe = probe_media(path) or {}  # before any write of this file: slow on a NAS
     container = path.suffix.lstrip(".").lower() or None
     if media_file.video_codec is None and media_file.audio_codec is None:
-        media_file.video_codec = _str(probe.get("video_codec"))
-        media_file.video_pix_fmt = _str(probe.get("video_pix_fmt"))
-        media_file.audio_codec = _str(probe.get("audio_codec"))
-        media_file.container = container
-    src = SourceStreams(
-        media_file.video_codec, media_file.video_pix_fmt,
-        media_file.audio_codec, media_file.container or container,
-    )
+        src = SourceStreams(
+            _str(probe.get("video_codec")), _str(probe.get("video_pix_fmt")),
+            _str(probe.get("audio_codec")), container,
+        )
+        save_source_streams(session, media_file, src)
+    else:
+        src = SourceStreams(
+            media_file.video_codec, media_file.video_pix_fmt,
+            media_file.audio_codec, media_file.container or container,
+        )
     if not select_source(profile, list(media_file.variants), media_file, src).needs_variant:
         return False
     target = variant_target(probe, profile)
@@ -129,7 +137,9 @@ def ensure_device_variants(
         priority = PRIORITY_DEVICE_NOW if offset == 0 else PRIORITY_WATCH_AHEAD
         if _ensure_one(session, profile, device_id, candidate.media_files[0], priority):
             queued = True
-    session.commit()
+        # Commit per episode: the next one starts with a probe on the NAS, which must not
+        # run while this one's queued task holds the write lock.
+        session.commit()
     return queued
 
 
@@ -146,6 +156,9 @@ def enforce_retention(
     if index is None:
         return 0
     keep = {ep.id for ep in ordered[max(0, index - behind) : index + ahead + 1]}
+    # Rows first, files after the commit: deleting files on the NAS while the write lock is
+    # held would make every other writer wait on the disk.
+    files: list[Path] = []
     removed = 0
     for episode in ordered:
         if episode.id in keep:
@@ -154,11 +167,14 @@ def enforce_retention(
             for variant in list(media_file.variants):
                 if variant.recipe_id == DEFAULT_RECIPE.id:
                     continue  # the web Direct-Play variant is not a rotating device variant
-                with contextlib.suppress(OSError):
-                    Path(variant.path).unlink(missing_ok=True)
+                if variant.path:
+                    files.append(Path(variant.path))
                 session.delete(variant)
                 removed += 1
     session.commit()
+    for path in files:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
     return removed
 
 

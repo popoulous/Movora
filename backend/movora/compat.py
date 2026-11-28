@@ -12,10 +12,10 @@ allows). The "prepare a variant for this device" path attaches in phase 2.
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from movora.db.models import MediaFile, MediaVariant, VariantStatus
@@ -124,20 +124,38 @@ def source_streams(session: Session, media_file: MediaFile) -> SourceStreams:
     """
     container = (Path(media_file.path).suffix.lstrip(".").lower()) or None
     if media_file.video_codec is None and media_file.audio_codec is None:
-        probe = probe_media(Path(media_file.path))
+        probe = probe_media(Path(media_file.path))  # before any write: slow on a NAS
         if probe is not None:
-            media_file.video_codec = _str_or_none(probe.get("video_codec"))
-            media_file.video_pix_fmt = _str_or_none(probe.get("video_pix_fmt"))
-            media_file.audio_codec = _str_or_none(probe.get("audio_codec"))
-            media_file.container = container
-            with contextlib.suppress(Exception):
-                session.commit()
+            streams = SourceStreams(
+                video_codec=_str_or_none(probe.get("video_codec")),
+                video_pix_fmt=_str_or_none(probe.get("video_pix_fmt")),
+                audio_codec=_str_or_none(probe.get("audio_codec")),
+                container=container,
+            )
+            save_source_streams(session, media_file, streams)
+            return streams  # the probed values, whether or not the save went through
     return SourceStreams(
         video_codec=media_file.video_codec,
         video_pix_fmt=media_file.video_pix_fmt,
         audio_codec=media_file.audio_codec,
         container=media_file.container or container,
     )
+
+
+def save_source_streams(session: Session, media_file: MediaFile, streams: SourceStreams) -> bool:
+    """Persist probed codecs in their own short transaction. Best effort: a lost race for
+    the write lock rolls back cleanly — leaving the session usable for the caller — and
+    the next look probes again. True if saved."""
+    media_file.video_codec = streams.video_codec
+    media_file.video_pix_fmt = streams.video_pix_fmt
+    media_file.audio_codec = streams.audio_codec
+    media_file.container = streams.container
+    try:
+        session.commit()
+    except OperationalError:
+        session.rollback()
+        return False
+    return True
 
 
 @dataclass(frozen=True)

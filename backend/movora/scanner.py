@@ -13,17 +13,20 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from movora.artifacts import (
+    assets_dir,
     has_local_copy,
+    media_file_artifact_paths,
     release_episode_thumbnail,
-    remove_media_file_artifacts,
+    unlink_paths,
 )
 from movora.db.models import (
     Episode,
@@ -87,6 +90,45 @@ class _Target:
         return (self.candidate.title, self.season, self.number)
 
 
+@dataclass(frozen=True)
+class Placement:
+    """Where a file or an episode goes: its series title, season and episode number."""
+
+    title: str
+    season: int
+    number: int
+    end_number: int | None
+    episode_title: str | None = None  # the file's container title, for a newly made episode
+
+    @property
+    def slot(self) -> Slot:
+        return (self.title, self.season, self.number)
+
+
+@dataclass
+class ScanPlan:
+    """Everything one scan will change, as plain data (ids and paths, no ORM objects).
+
+    Worked out with no write transaction open — the walk, the title reads and the rest of
+    the slow disk I/O all happen while planning — and then applied in one short
+    transaction (``apply_scan``), so other writers never wait on the NAS. Being plain
+    data, a plan can be applied in a fresh session, and applied again if the first try
+    lost a race for the write lock.
+    """
+
+    library_id: int
+    doomed: list[int] = field(default_factory=list)  # media files to drop
+    vacated: list[int] = field(default_factory=list)  # episodes left with no file
+    renames: dict[int, str] = field(default_factory=dict)  # media file id -> its new path
+    restored: list[int] = field(default_factory=list)  # originals found back on disk
+    relocations: dict[int, Placement] = field(default_factory=dict)  # episode id -> slot
+    end_updates: dict[int, int | None] = field(default_factory=dict)  # episode id -> range
+    moves: list[tuple[int, Placement]] = field(default_factory=list)  # media file id -> slot
+    new_files: list[tuple[str, Placement]] = field(default_factory=list)
+    artifacts: list[Path] = field(default_factory=list)  # generated files of the doomed
+    asset_dirs: list[Path] = field(default_factory=list)
+
+
 def scan_library(
     session: Session,
     library: Library,
@@ -100,7 +142,26 @@ def scan_library(
     "one folder per show" layout), not by per-file title parsing — so extras and
     inconsistent file names don't spawn a series each. Extras sub-folders are skipped.
     The same show folder on two library folders is one series.
+
+    Three phases: plan (all the slow I/O, no write transaction), apply (one short
+    transaction), then delete the generated files of what was dropped — after the commit,
+    so the database never waits on file deletion either.
     """
+    plan = plan_scan(session, library, title_prober, on_progress, data_dir)
+    new_ids = apply_scan(session, plan)
+    session.commit()
+    remove_scan_artifacts(plan)
+    return new_ids
+
+
+def plan_scan(
+    session: Session,
+    library: Library,
+    title_prober: TitleProber | None = None,
+    on_progress: ProgressFn | None = None,
+    data_dir: Path | None = None,
+) -> ScanPlan:
+    """Phase 1: read the folders and the index, decide every change. Writes nothing."""
     prober = title_prober or probe_container_title
     parser = parser_for(library.kind)
     roots = _current_roots(session, library)
@@ -108,15 +169,17 @@ def scan_library(
     # Confirm each listing once, before anything is built on it: a share can come off (or
     # be swapped for another mount) while it is walked, and a listing taken across such a
     # change must neither renumber a show nor prune it. This one answer decides all three
-    # — what is pruned, what is indexed, and which shows are frozen — so a change can't
-    # slip in between a check that freezes and a later one that only skips the prune.
+    # — what is pruned, what is indexed, and which shows are frozen.
     for walk in walks:
         if walk.healthy and not _listing_still_valid(walk):
             walk.healthy = False
     prunable = [walk.root for walk in walks if walk.healthy]
     failed = [walk.root for walk in walks if not walk.healthy]
+    on_disk = {str(path) for walk in walks if walk.healthy for path in walk.files}
 
+    plan = ScanPlan(library_id=library.id)
     indexed = _library_media_files(session, library.id)
+    by_path = {media_file.path: media_file for media_file in indexed}
     # A show with files on a folder we can't see right now is frozen for this scan: its
     # season numbering would be worked out from half its folders, and re-mapping on that
     # basis would move (and merge) episodes that are perfectly fine.
@@ -125,17 +188,13 @@ def scan_library(
         for media_file in indexed
         if root_for(Path(media_file.path), failed) is not None
     }
-    # Prune before placing anything, so the slots are judged by what is really left: an
-    # episode whose files are all gone (a deleted season) no longer holds its slot against
-    # the season moving up into it. Its row stays until the end of the scan, though — a
-    # file that was merely renamed lands back on it and keeps its watch progress.
-    on_disk = {str(path) for walk in walks if walk.healthy for path in walk.files}
-    _prune_missing(session, library.id, roots, prunable, on_disk, data_dir)
-    session.expire_all()  # drop the pruned files from the loaded episodes' collections
+    doomed = _find_missing(indexed, roots, prunable, on_disk)
+    plan.restored = [
+        media_file.id
+        for media_file in indexed
+        if media_file.original_deleted and media_file.path in on_disk
+    ]
 
-    by_path = {
-        media_file.path: media_file for media_file in _library_media_files(session, library.id)
-    }
     series_by_title = {
         series.title: series
         for series in session.scalars(select(Series).where(Series.library_id == library.id))
@@ -152,52 +211,128 @@ def scan_library(
                 continue
             candidates.append(_Candidate(path, walk.root, fields, title))
 
+    # An unambiguous rename keeps its record — same id, so its normalized copy, variants
+    # and episode (with the watch progress) stay with it — instead of a delete plus a new
+    # file. It has to be paired before any slot is handed out, or a new file landing on
+    # the old slot would inherit someone else's progress.
+    existing_for = {path: media_file for path, media_file in by_path.items()}
+    for media_file, candidate in _pair_renames(
+        doomed, candidates, by_path, prunable, parser, library.kind
+    ):
+        doomed.remove(media_file)
+        plan.renames[media_file.id] = str(candidate.path)
+        existing_for[str(candidate.path)] = media_file
+
     targets = _plan_targets(candidates, _load_mappings(session, library.id), series_by_title)
-    relocated = _relocate_episodes(session, library, targets, by_path)
+    doomed_ids = {media_file.id for media_file in doomed}
+    relocated = _plan_relocations(session, library.id, targets, existing_for, doomed_ids, plan)
 
     total = len(targets)
-    new_files: list[MediaFile] = []
     for index, target in enumerate(targets, start=1):
         if on_progress is not None:
             on_progress(index, total)
         path = target.candidate.path
-        existing = by_path.get(str(path))
-        if existing is not None and existing.episode_id in relocated:
-            continue  # moved together with its whole episode above
-        series = _get_or_create_series(session, library, target.candidate.title)
-        season = _get_or_create_season(session, series, target.season)
+        existing = existing_for.get(str(path))
         if existing is not None:
-            # Re-scan reconciles: move the file if its season/episode mapping changed,
-            # keeping the media_file id so the normalized output stays linked. The old
-            # episode's title described the old slot (which may keep other files), so a
-            # newly created episode takes the file's own container title — probed only
-            # when the episode is actually new, to keep re-scans cheap on slow storage.
-            episode = session.scalar(
-                select(Episode).where(
-                    Episode.season_id == season.id, Episode.number == target.number
-                )
-            )
-            if episode is None:
-                episode = _get_or_create_episode(
-                    session, season, target.number, prober(path), target.end_number
-                )
-            else:
-                episode.end_number = target.end_number  # keep the range in sync on re-scan
-            if existing.episode_id != episode.id:
-                _migrate_watch_state(session, existing.episode_id, episode.id)
-                _migrate_thumbnail(existing, episode)
-                existing.episode = episode
+            if existing.episode_id in relocated or _slot_of(existing.episode) == target.slot:
+                continue  # moves with its whole episode, or stays where it is
+            plan.moves.append((existing.id, _placement(target, prober(path))))
             continue
-        episode = _get_or_create_episode(
-            session, season, target.number, prober(path), target.end_number
-        )
-        media_file = MediaFile(episode=episode, path=str(path))
+        plan.new_files.append((str(path), _placement(target, prober(path))))
+
+    plan.doomed = sorted(doomed_ids)
+    if data_dir is not None:
+        for media_file in doomed:
+            plan.artifacts.extend(media_file_artifact_paths(media_file, data_dir))
+            plan.asset_dirs.append(assets_dir(media_file.id, data_dir))
+    return plan
+
+
+def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
+    """Phase 2: apply a plan in the current transaction — no I/O, no commit. Returns the
+    ids of the media files added."""
+    library = session.get(Library, plan.library_id)
+    if library is None:
+        return []
+    for media_file_id in plan.doomed:
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is not None:
+            release_episode_thumbnail(media_file)
+            session.delete(media_file)
+    session.flush()
+    for episode_id in plan.vacated:
+        # Its content is gone: it goes with its progress, and no new file inherits it.
+        episode = session.get(Episode, episode_id)
+        if episode is not None:
+            # Reload the collection first: the files just deleted are still listed in it,
+            # and the delete-orphan cascade would try to delete them a second time.
+            session.expire(episode, ["media_files"])
+            session.delete(episode)
+    session.flush()
+    for media_file_id, path in plan.renames.items():
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is not None:
+            media_file.path = path
+    for media_file_id in plan.restored:
+        # The original is on disk after all (its trash step failed half-way): playback
+        # must take subtitles and fonts from it again, not from the preserved copies.
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is not None:
+            media_file.original_deleted = False
+    for episode_id, placement in plan.relocations.items():
+        episode = session.get(Episode, episode_id)
+        if episode is None:
+            continue
+        series = _get_or_create_series(session, library, placement.title)
+        episode.season = _get_or_create_season(session, series, placement.season)
+        episode.number = placement.number
+        episode.end_number = placement.end_number
+    for episode_id, end_number in plan.end_updates.items():
+        episode = session.get(Episode, episode_id)
+        if episode is not None:
+            episode.end_number = end_number  # keep the range in sync on re-scan
+    session.flush()
+    for media_file_id, placement in plan.moves:
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is None:
+            continue
+        # Re-scan reconciles: move the file if its season/episode mapping changed,
+        # keeping the media_file id so the normalized output stays linked.
+        episode = _episode_at(session, library, placement)
+        if media_file.episode_id != episode.id:
+            _migrate_watch_state(session, media_file.episode_id, episode.id)
+            _migrate_thumbnail(media_file, episode)
+            media_file.episode = episode
+    new_files: list[MediaFile] = []
+    for path, placement in plan.new_files:
+        media_file = MediaFile(episode=_episode_at(session, library, placement), path=path)
         session.add(media_file)
         new_files.append(media_file)
     session.flush()
     prune_empty(session, library.id)
-    session.commit()
     return [media_file.id for media_file in new_files]
+
+
+def remove_scan_artifacts(plan: ScanPlan) -> None:
+    """Phase 3, after the commit: delete the generated files of the dropped records."""
+    unlink_paths(plan.artifacts)
+    for directory in plan.asset_dirs:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _placement(target: _Target, episode_title: str | None = None) -> Placement:
+    return Placement(
+        target.candidate.title, target.season, target.number, target.end_number, episode_title
+    )
+
+
+def _episode_at(session: Session, library: Library, placement: Placement) -> Episode:
+    """The episode at a slot (keeping its range in sync), made if there is none yet."""
+    series = _get_or_create_series(session, library, placement.title)
+    season = _get_or_create_season(session, series, placement.season)
+    return _get_or_create_episode(
+        session, season, placement.number, placement.episode_title, placement.end_number
+    )
 
 
 def _current_roots(session: Session, library: Library) -> list[Path]:
@@ -289,80 +424,148 @@ def _plan_targets(
     return targets
 
 
-def _relocate_episodes(
-    session: Session,
-    library: Library,
-    targets: list[_Target],
+RenameKey = tuple[str, str, int | None, int | None, int | None, bool]
+
+
+def _rename_key(path: Path, title: str, fields: ParsedFields) -> RenameKey:
+    # The physical folder and the show it belongs to come first: the parsed numbers alone
+    # are the same for "Show - 01.mkv", "Show - 01 v2.mkv" and "Another Show - 01.mkv".
+    return (
+        str(path.parent), title, fields.season, fields.episode, fields.episode_end,
+        fields.special,
+    )
+
+
+def _pair_renames(
+    missing: list[MediaFile],
+    candidates: list[_Candidate],
     by_path: dict[str, MediaFile],
+    prunable: list[Path],
+    parser: ParserStrategy,
+    kind: LibraryKind,
+) -> list[tuple[MediaFile, _Candidate]]:
+    """Missing records matched to newly found files that are plainly the same file under
+    a new name: same folder, same show, same parsed season/episode — and exactly one of
+    each for that key. Anything less certain is no rename: nothing is inherited."""
+    gone: dict[RenameKey, list[MediaFile]] = {}
+    for media_file in missing:
+        path = Path(media_file.path)
+        root = root_for(path, prunable)
+        if root is None:
+            continue  # its folder left the library: never the source of a rename
+        fields = parser.parse(path.name)
+        title = _series_title(path, root, parser, fields, kind)
+        gone.setdefault(_rename_key(path, title, fields), []).append(media_file)
+    arrived: dict[RenameKey, list[_Candidate]] = {}
+    for candidate in candidates:
+        if str(candidate.path) not in by_path:
+            key = _rename_key(candidate.path, candidate.title, candidate.fields)
+            arrived.setdefault(key, []).append(candidate)
+    return [
+        (records[0], arrived[key][0])
+        for key, records in gone.items()
+        if len(records) == 1 and len(arrived.get(key, [])) == 1
+    ]
+
+
+def _plan_relocations(
+    session: Session,
+    library_id: int,
+    targets: list[_Target],
+    existing_for: dict[str, MediaFile],
+    doomed_ids: set[int],
+    plan: ScanPlan,
 ) -> set[int]:
-    """Pass 2a: when every file of an episode moves to the same new slot, move the episode
-    row itself, so its watch progress, thumbnail and title travel with the content.
+    """Decide which episodes move as a whole, so their watch progress, thumbnail and title
+    travel with the content. Writes nothing — fills ``plan``. Returns the moved ids.
 
     Moving file by file instead would land a file on the episode still sitting at its
     target slot — merging two episodes' progress — whenever a renumbering shifts several
     seasons at once (a new season folder that sorts first). File-level moves remain for
     the cases that need them: an episode that splits, or two different episodes that
-    really end up on one slot. Returns the ids of the episodes moved.
+    really end up on one slot. An episode whose files are all being dropped holds no
+    slot: it is removed (``plan.vacated``), so neither a moving episode nor a new file
+    lands on it and inherits a deleted episode's progress.
     """
+    episodes = list(
+        session.scalars(
+            select(Episode)
+            .join(Season)
+            .join(Series)
+            .where(Series.library_id == library_id)
+            .options(selectinload(Episode.media_files))
+        )
+    )
+    remaining = {
+        episode.id: sum(1 for media_file in episode.media_files if media_file.id not in doomed_ids)
+        for episode in episodes
+    }
+    plan.vacated = [episode.id for episode in episodes if remaining[episode.id] == 0]
     moving: dict[int, list[_Target]] = {}
-    episodes: dict[int, Episode] = {}
     for target in targets:
-        media_file = by_path.get(str(target.candidate.path))
+        media_file = existing_for.get(str(target.candidate.path))
         if media_file is None:
             continue
         episode = media_file.episode
         if _slot_of(episode) == target.slot:
+            plan.end_updates[episode.id] = target.end_number
             continue
         moving.setdefault(episode.id, []).append(target)
-        episodes[episode.id] = episode
-    plan: dict[int, _Target] = {
+    relocation: dict[int, _Target] = {
         episode_id: items[0]
         for episode_id, items in moving.items()
-        if len({item.slot for item in items}) == 1
-        and len(items) == len(episodes[episode_id].media_files)
+        if len({item.slot for item in items}) == 1 and len(items) == remaining[episode_id]
     }
-    if not plan:
-        return set()
-    # Only an episode that still has a file holds its slot. One emptied by the prune (its
-    # season was deleted) is on its way out and must not push the season moving into its
-    # place back onto file-by-file moves — those would hand it the deleted one's progress.
     occupants: dict[Slot, set[int]] = {}
-    vacated: dict[Slot, list[Episode]] = {}
-    for episode in session.scalars(
-        select(Episode).join(Season).join(Series).where(Series.library_id == library.id)
-    ):
-        if episode.media_files:
+    for episode in episodes:
+        if remaining[episode.id] > 0:
             occupants.setdefault(_slot_of(episode), set()).add(episode.id)
-        else:
-            vacated.setdefault(_slot_of(episode), []).append(episode)
     # Drop relocations whose target stays taken; repeat, since an episode that no longer
     # moves keeps occupying its own slot, which may be another one's target.
     changed = True
     while changed:
         changed = False
         claims: dict[Slot, int] = {}
-        for target in plan.values():
+        for target in relocation.values():
             claims[target.slot] = claims.get(target.slot, 0) + 1
-        for episode_id, target in list(plan.items()):
-            staying = occupants.get(target.slot, set()) - plan.keys()
+        for episode_id, target in list(relocation.items()):
+            staying = occupants.get(target.slot, set()) - relocation.keys()
             if staying or claims[target.slot] > 1:
-                del plan[episode_id]
+                del relocation[episode_id]
                 changed = True
-    for target in plan.values():
-        # The emptied episode sitting where this one is going is gone for good: drop it
-        # now (with its progress), so the slot never holds two episodes.
-        for leftover in vacated.pop(target.slot, []):
-            session.delete(leftover)
-    session.flush()
-    for episode_id, target in plan.items():
-        series = _get_or_create_series(session, library, target.candidate.title)
-        season = _get_or_create_season(session, series, target.season)
-        episode = episodes[episode_id]
-        episode.season = season
-        episode.number = target.number
-        episode.end_number = target.end_number
-    session.flush()
-    return set(plan)
+    for episode_id, target in relocation.items():
+        plan.relocations[episode_id] = _placement(target)
+    return set(relocation)
+
+
+def _find_missing(
+    indexed: list[MediaFile], roots: list[Path], prunable: list[Path], on_disk: set[str]
+) -> list[MediaFile]:
+    """Records whose file has vanished (deleted/renamed), to drop so stale entries don't
+    linger; ``prune_empty`` then clears the emptied episodes/seasons/series.
+
+    Safety, per folder: if a folder's storage doesn't answer (or its expected mount is
+    gone), the drive is offline rather than every file on it deleted — never wipe its
+    entries and their watch history then. Finding nothing on a folder that does answer is
+    a different thing: it really was emptied, and its entries have to go, or the last
+    deleted file would linger as a card that plays nothing. A file under none of the
+    library's folders belonged to a folder taken out of the library, so it goes too.
+    Never dropped: a record whose original was sent to the trash on purpose while
+    Movora's own playable copy is the only one left.
+    """
+    missing: list[MediaFile] = []
+    for media_file in indexed:
+        path = Path(media_file.path)
+        root = root_for(path, roots)
+        if root is None:
+            gone = True
+        elif root in prunable:
+            gone = media_file.path not in on_disk and not path.is_file()
+        else:
+            continue
+        if gone and not has_local_copy(media_file):
+            missing.append(media_file)
+    return missing
 
 
 def _slot_of(episode: Episode) -> Slot:
@@ -382,47 +585,6 @@ def _load_mappings(
             .where(Series.library_id == library_id)
         )
     }
-
-
-def _prune_missing(
-    session: Session,
-    library_id: int,
-    roots: list[Path],
-    prunable: list[Path],
-    on_disk: set[str],
-    data_dir: Path | None,
-) -> None:
-    """Drop media files that have vanished from disk (deleted/renamed) so stale entries
-    don't linger, then ``prune_empty`` clears the emptied episodes/seasons/series. The
-    file's generated artifacts (normalized mp4, device variants, thumbnail, preserved
-    assets) are deleted too so nothing is left behind as garbage.
-
-    Safety, per folder: if a folder's storage doesn't answer (or its expected mount is
-    gone), the drive is offline rather than every file on it deleted — never wipe its
-    entries and their watch history then. Finding nothing on a folder that does answer is
-    a different thing: it really was emptied, and its entries have to go, or the last
-    deleted file would linger as a card that plays nothing. A file under none of the
-    library's folders belonged to a folder taken out of the library, so it goes too.
-    Never pruned: a record whose original was sent to the trash on purpose while Movora's
-    own playable copy is the only one left.
-    """
-    for media_file in _library_media_files(session, library_id):
-        path = Path(media_file.path)
-        root = root_for(path, roots)
-        if root is None:
-            gone = True
-        elif root in prunable:
-            gone = media_file.path not in on_disk and not path.is_file()
-        else:
-            continue
-        if not gone or has_local_copy(media_file):
-            continue
-        if data_dir is not None:
-            remove_media_file_artifacts(media_file, data_dir)
-        else:
-            release_episode_thumbnail(media_file)
-        session.delete(media_file)
-    session.flush()
 
 
 def _migrate_thumbnail(media_file: MediaFile, new_episode: Episode) -> None:

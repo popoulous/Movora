@@ -8,10 +8,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import OperationalError
 
 from movora import __version__, settings_store
 from movora.api.auth_routes import router as auth_router
@@ -161,6 +162,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(capability_router)  # public: synthetic codec probe clips (no auth)
     app.include_router(device_router)  # auth enforced per-handler (CurrentUserDep)
     app.include_router(router, dependencies=[Depends(get_current_user)])  # everything else: auth
+
+    @app.exception_handler(OperationalError)
+    async def database_busy(request: Request, exc: OperationalError) -> JSONResponse:
+        # A last resort: writers keep their transactions short, so a request should never
+        # wait out the busy timeout. If one still does, it is a temporary state — say so
+        # (503 + Retry-After) instead of an opaque 500. Any other database error is a bug.
+        if "database is locked" not in str(exc):
+            raise exc
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "the server is busy writing; try again"},
+            headers={"Retry-After": "2"},
+        )
 
     @app.get("/health")
     def health() -> dict[str, str]:

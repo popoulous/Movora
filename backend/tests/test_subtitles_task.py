@@ -70,6 +70,12 @@ def _subtitles_task(session: Session, media_file_id: int) -> Task:
     return task
 
 
+def _run_and_save(session: Session, task: Task, output_dir: Path) -> None:
+    """Run the task and save its outcome the way the worker does (result + final state)."""
+    _run_subtitles_task(session, task, output_dir).apply(session, task)
+    session.commit()
+
+
 # --- _run_subtitles_task (one episode) ----------------------------------------------------
 
 
@@ -96,7 +102,7 @@ def test_run_warms_only_embedded_tracks(
 
         data_dir = tmp_path / "data"
         task = _subtitles_task(session, media_file.id)
-        _run_subtitles_task(session, task, data_dir / "normalized")
+        _run_and_save(session, task, data_dir / "normalized")
 
         assert task.status == JobStatus.DONE
         # Only the embedded track is demuxed; the sidecar is left alone.
@@ -121,7 +127,7 @@ def test_run_skips_deleted_original(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         monkeypatch.setattr(normalize_module, "load_subtitle", fake_load)
 
         task = _subtitles_task(session, media_file.id)
-        _run_subtitles_task(session, task, tmp_path / "data" / "normalized")
+        _run_and_save(session, task, tmp_path / "data" / "normalized")
 
         assert task.status == JobStatus.DONE
         assert task.message == "source gone"
@@ -144,7 +150,7 @@ def test_run_one_failing_track_does_not_fail_the_task(
         monkeypatch.setattr(normalize_module, "load_subtitle", boom)
 
         task = _subtitles_task(session, media_file.id)
-        _run_subtitles_task(session, task, tmp_path / "data" / "normalized")
+        _run_and_save(session, task, tmp_path / "data" / "normalized")
 
         assert task.status == JobStatus.DONE  # best-effort: a bad track is swallowed
         assert task.message == "0 subtitles"

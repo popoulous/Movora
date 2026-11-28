@@ -14,6 +14,9 @@ class Base(DeclarativeBase):
     pass
 
 
+BUSY_TIMEOUT_MS = 30_000
+
+
 def create_db_engine(database_path: Path | str = "movora.db", *, echo: bool = False) -> Engine:
     if str(database_path) == ":memory:":
         engine = create_engine(
@@ -37,10 +40,13 @@ def create_db_engine(database_path: Path | str = "movora.db", *, echo: bool = Fa
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection: Any, _record: Any) -> None:
         # WAL lets the worker and the web server write concurrently; busy_timeout
-        # waits instead of failing with 'database is locked'.
+        # waits instead of failing with 'database is locked'. Writers keep their
+        # transactions short (slow I/O runs outside them),
+        # so a wait is normally milliseconds; the generous ceiling only keeps a rare
+        # longer one from reaching the user as an error.
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 

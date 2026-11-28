@@ -10,6 +10,7 @@ pruning on a partial or mismatched view of a share.
 from __future__ import annotations
 
 import os
+import sqlite3
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -20,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from movora import normalize as normalize_module
+from movora import scanner as scanner_module
 from movora import storage as storage_module
 from movora.api.app import create_app
 from movora.config import Settings
@@ -270,6 +272,115 @@ def test_a_renamed_file_keeps_its_episodes_progress(tmp_path: Path) -> None:
 
         assert _media(session, old_name) is None
         assert _progress(session, new_name) == 456.0
+
+
+def _shift_with_rename(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    """Two seasons, then a season that sorts first arrives while the old first season's
+    file is renamed."""
+    root = tmp_path / "lib"
+    renamed_from = _touch(root / "Show" / "02 Arc B" / "Show - 01.mkv")
+    third = _touch(root / "Show" / "03 Arc C" / "Show - 01.mkv")
+    return root, renamed_from, renamed_from.with_name("Show - 01 v2.mkv"), third, (
+        root / "Show" / "01 Arc A" / "Show - 01.mkv"
+    )
+
+
+def test_a_rename_during_a_season_shift_keeps_its_own_progress(tmp_path: Path) -> None:
+    root, renamed_from, renamed_to, third, inserted = _shift_with_rename(tmp_path)
+    with _session() as session:
+        library = _library(session, root)
+        _scan(session, library)
+        _watch(session, renamed_from, 456.0)
+        _watch(session, third, 90.0)
+
+        renamed_from.rename(renamed_to)
+        _touch(inserted)
+        _scan(session, library)
+
+        assert _slot(session, inserted) == ("Show", 1, 1)
+        assert _slot(session, renamed_to) == ("Show", 2, 1)
+        assert _slot(session, third) == ("Show", 3, 1)
+        assert _progress(session, renamed_to) == 456.0
+        assert _progress(session, third) == 90.0
+        assert _progress(session, inserted) is None  # the new season starts clean
+
+
+def test_an_interrupted_scan_leaves_everything_where_it_was(tmp_path: Path) -> None:
+    """All the slow reading happens before anything is written, and the whole change is
+    one commit: a failure half-way leaves the index exactly as it was."""
+    root, renamed_from, renamed_to, third, inserted = _shift_with_rename(tmp_path)
+    with _session() as session:
+        library = _library(session, root)
+        _scan(session, library)
+        _watch(session, renamed_from, 456.0)
+        old_id = cast(MediaFile, _media(session, renamed_from)).id
+
+        renamed_from.rename(renamed_to)
+        _touch(inserted)
+
+        def failing_prober(path: Path) -> str | None:
+            raise OSError("the NAS stopped answering")
+
+        with pytest.raises(OSError):
+            scan_library(session, library, title_prober=failing_prober)
+        session.rollback()
+
+        assert _slot(session, renamed_from) == ("Show", 1, 1)
+        assert _slot(session, third) == ("Show", 2, 1)
+        assert _progress(session, renamed_from) == 456.0
+        assert _media(session, inserted) is None
+
+        _scan(session, library)  # the next, clean run
+        renamed = _media(session, renamed_to)
+        assert renamed is not None and renamed.id == old_id  # the same record, renamed
+        assert _slot(session, renamed_to) == ("Show", 2, 1)
+        assert _progress(session, renamed_to) == 456.0
+        assert _progress(session, inserted) is None
+
+
+def test_only_an_unambiguous_rename_inherits(tmp_path: Path) -> None:
+    """Same parsed numbers are not enough: the show has to match too, and exactly one
+    file may have gone and one arrived for it."""
+    root = tmp_path / "lib"
+    flat = _touch(root / "Show - 01.mkv")  # flat: the show title comes from the file name
+    boxed = _touch(root / "Box" / "Box - 01.mkv")
+    with _session() as session:
+        library = _library(session, root)
+        _scan(session, library)
+        _watch(session, flat, 456.0)
+        _watch(session, boxed, 33.0)
+
+        flat_new = flat.with_name("Show - 01 v2.mkv")
+        flat.rename(flat_new)
+        other_show = _touch(root / "Another Show - 01.mkv")  # same numbers, other show
+        # Inside one show's folder, two arrivals for one departure are ambiguous.
+        boxed.rename(boxed.with_name("Box - 01 v2.mkv"))
+        _touch(boxed.with_name("Box - 01 alt.mkv"))
+        _scan(session, library)
+
+        assert _progress(session, flat_new) == 456.0
+        assert _progress(session, other_show) is None
+        assert _progress(session, boxed.with_name("Box - 01 alt.mkv")) is None
+        assert _progress(session, boxed.with_name("Box - 01 v2.mkv")) is None
+
+
+def test_a_half_finished_trash_is_set_right_by_the_next_scan(tmp_path: Path) -> None:
+    """The trash step failed after its intent was saved: the original is still on disk,
+    so it must count as present again (playback takes subtitles and fonts from it)."""
+    root = tmp_path / "lib"
+    original = _touch(root / "Show" / "Show - 01.mkv")
+    with _session() as session:
+        library = _library(session, root)
+        _scan(session, library)
+        media = _media(session, original)
+        assert media is not None
+        media.original_deleted = True
+        session.commit()
+
+        _scan(session, library)
+
+        restored = _media(session, original)
+        assert restored is not None and restored.original_deleted is False
 
 
 def test_a_mount_change_during_the_walk_renumbers_nothing(
@@ -540,6 +651,37 @@ def test_a_remount_during_the_walk_skips_the_prune(
         assert _media(session, gone) is not None
 
 
+def test_the_scan_never_holds_the_write_lock_while_reading_a_title(tmp_path: Path) -> None:
+    """Reading a new file's title is slow on a NAS. If the scan held the write lock through
+    it, a scan button pressed meanwhile failed with "database is locked" (an HTTP 500)."""
+    root = tmp_path / "lib"
+    for show in ("Alpha", "Beta"):
+        for season in ("Season 1", "Season 2"):
+            _touch(root / show / season / f"{show} - 01.mkv")
+    database = tmp_path / "scan.db"
+    engine = create_db_engine(database)
+    init_db(engine)
+    blocked: list[str] = []
+
+    def probe_while_another_writer_waits(path: Path) -> str | None:
+        other = sqlite3.connect(database, timeout=0.2)  # a short wait, like a busy request
+        try:
+            other.execute("BEGIN IMMEDIATE")  # take the write lock, as any writer does
+            other.rollback()
+        except sqlite3.OperationalError:
+            blocked.append(path.name)
+        finally:
+            other.close()
+        return None
+
+    with create_session_factory(engine)() as session:
+        library = _library(session, root)
+        scan_library(session, library, title_prober=probe_while_another_writer_waits)
+        assert len(session.scalars(select(MediaFile)).all()) == 4
+
+    assert blocked == []
+
+
 # --- the queue ---------------------------------------------------------------
 
 
@@ -577,26 +719,50 @@ def _status(factory: sessionmaker[Session], task_id: int) -> JobStatus:
         return task.status
 
 
-def test_a_rescan_requested_just_before_a_scan_closes_runs_again(tmp_path: Path) -> None:
-    factory = _file_factory(tmp_path)
-    library_id, task_id = _scan_task(factory, tmp_path)
-    with factory() as worker:
-        task = worker.get(Task, task_id)
-        assert task is not None
-        _request_rescan(factory, library_id)  # lands while the scan is still RUNNING
-        normalize_module._finish_scan(worker, task, message="done")
-    assert _status(factory, task_id) == JobStatus.PENDING
+def _run_scan(factory: sessionmaker[Session], task_id: int, tmp_path: Path) -> None:
+    registry = cast(MetadataRegistry, None)  # a scan never asks for metadata itself
+    normalize_module._process_task(factory, task_id, tmp_path / "data" / "normalized", registry)
 
 
-def test_a_rescan_requested_just_after_a_scan_closes_is_queued(tmp_path: Path) -> None:
+def test_a_rescan_requested_while_a_scan_runs_plans_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request lands while the scan is reading titles: its plan predates it, so the
+    scan plans again before saving — and the second plan sees what the first did not."""
+    root = tmp_path / "lib"
+    _touch(root / "Show" / "Show - 01.mkv")
     factory = _file_factory(tmp_path)
-    library_id, task_id = _scan_task(factory, tmp_path)
-    with factory() as worker:
-        task = worker.get(Task, task_id)
-        assert task is not None
-        normalize_module._finish_scan(worker, task, message="done")
-        assert _status(factory, task_id) == JobStatus.DONE
-        _request_rescan(factory, library_id)  # the worker's session still holds the task
+    library_id, task_id = _scan_task(factory, root)
+    late = root / "Show" / "Show - 02.mkv"
+    plans: list[str] = []
+
+    def title(path: Path) -> str | None:
+        plans.append(path.name)
+        if len(plans) == 1:
+            _touch(late)  # arrives mid-scan...
+            _request_rescan(factory, library_id)  # ...and a scan is asked for
+        return None
+
+    monkeypatch.setattr(scanner_module, "probe_container_title", title)
+    _run_scan(factory, task_id, tmp_path)
+
+    assert _status(factory, task_id) == JobStatus.DONE
+    with factory() as session:
+        names = {Path(path).name for path in session.scalars(select(MediaFile.path))}
+        assert names == {"Show - 01.mkv", "Show - 02.mkv"}
+        library = session.get(Library, library_id)
+        assert library is not None and library.rescan_requested is False
+
+
+def test_a_rescan_requested_just_after_a_scan_closes_is_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = _file_factory(tmp_path)
+    library_id, task_id = _scan_task(factory, tmp_path / "lib")
+    monkeypatch.setattr(scanner_module, "probe_container_title", lambda _p: None)
+    _run_scan(factory, task_id, tmp_path)
+    assert _status(factory, task_id) == JobStatus.DONE
+    _request_rescan(factory, library_id)
     assert _status(factory, task_id) == JobStatus.PENDING
 
 

@@ -372,8 +372,13 @@ def scan(
     background: BackgroundTasks,
     admin: AdminDep,
 ) -> dict[str, str]:
-    if session.get(Library, library_id) is None:
+    library = session.get(Library, library_id)
+    if library is None:
         raise HTTPException(status_code=404, detail="library not found")
+    # Saved first: if this library's scan is already running, its plan predates this press
+    # and it plans again instead of finishing on what it saw before (see normalize).
+    library.rescan_requested = True
+    session.commit()
     enqueue_scan(session, library_id)
     _run_worker(request, background)
     return {"status": "queued"}

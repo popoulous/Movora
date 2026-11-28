@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shutil
 import signal
@@ -23,11 +24,13 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from send2trash import send2trash
-from sqlalchemy import select, update
+from sqlalchemy import inspect, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -66,7 +69,7 @@ from movora.intro import (
 from movora.metadata import MetadataRegistry, TmdbProvider
 from movora.normalization import WEB_TARGET, RemuxFirstPlanner, needs_normalization
 from movora.recipes import DEFAULT_RECIPE, recipe_id_for
-from movora.scanner import scan_library
+from movora.scanner import apply_scan, plan_scan, remove_scan_artifacts
 from movora.streaming import DirectPlayStrategy
 from movora.subtitles import (
     discover_tracks_cached,
@@ -170,6 +173,26 @@ def normalize_media_file(
     on_start: Callable[[int], None] | None = None,
 ) -> Path:
     """Transcode/remux a media file to a web Direct-Play mp4 and record it."""
+    output, source_fp = transcode_web(
+        media_file, planner, output_dir=output_dir, ffmpeg_path=ffmpeg_path,
+        on_progress=on_progress, on_start=on_start,
+    )
+    record_normalized(session, media_file, output, source_fp)
+    session.commit()
+    return output
+
+
+def transcode_web(
+    media_file: MediaFile,
+    planner: NormalizationPlanner,
+    *,
+    output_dir: Path,
+    ffmpeg_path: str | None = None,
+    on_progress: ProgressCallback | None = None,
+    on_start: Callable[[int], None] | None = None,
+) -> tuple[Path, str | None]:
+    """The slow half of a normalize — probe, ffmpeg, verify, and the source's fingerprint —
+    with nothing written to the database. Returns (output, source fingerprint)."""
     ffmpeg = ffmpeg_path or shutil.which("ffmpeg")
     if ffmpeg is None:
         raise RuntimeError("ffmpeg is not available")
@@ -187,11 +210,16 @@ def normalize_media_file(
         on_progress=on_progress, on_start=on_start,
         verify=lambda p: p is not None and p.get("video_codec") == "h264",
     )
+    return output, fingerprint(source)
+
+
+def record_normalized(
+    session: Session, media_file: MediaFile, output: Path, source_fp: str | None
+) -> None:
+    """The quick half: mark the file optimized and upsert its web variant (no I/O)."""
     media_file.normalized_path = str(output)
     media_file.is_normalized = True
-    record_web_variant(session, media_file, output)
-    session.commit()
-    return output
+    record_web_variant(session, media_file, output, source_fp)
 
 
 def _ffmpeg_transcode(
@@ -245,7 +273,9 @@ def _ffmpeg_transcode(
     partial.replace(output)
 
 
-def record_web_variant(session: Session, media_file: MediaFile, output: Path) -> None:
+def record_web_variant(
+    session: Session, media_file: MediaFile, output: Path, source_fp: str | None
+) -> None:
     """Upsert the default web MediaVariant for a freshly normalized mp4.
 
     The integration layer reads playback from MediaVariant rows (plan §13.1), so a
@@ -259,7 +289,8 @@ def record_web_variant(session: Session, media_file: MediaFile, output: Path) ->
             MediaVariant.recipe_id == DEFAULT_RECIPE.id,
         )
     )
-    src_fp = fingerprint(Path(media_file.path))
+    # The fingerprint (a stat on the NAS) is taken by the caller BEFORE any write.
+    src_fp = source_fp
     if existing is None:
         session.add(
             MediaVariant(
@@ -291,7 +322,12 @@ _DEVICE_VARIANT_QUALITY = 80
 
 
 def record_variant(
-    session: Session, media_file: MediaFile, recipe_id: str, output: Path, target: VariantTarget
+    session: Session,
+    media_file: MediaFile,
+    recipe_id: str,
+    output: Path,
+    target: VariantTarget,
+    source_fp: str | None,
 ) -> None:
     """Upsert a device-specific MediaVariant with its real output codecs (plan §13)."""
     existing = session.scalar(
@@ -300,7 +336,7 @@ def record_variant(
             MediaVariant.recipe_id == recipe_id,
         )
     )
-    src_fp = fingerprint(Path(media_file.path))
+    src_fp = source_fp  # taken by the caller before any write (a stat on the NAS)
     if existing is None:
         session.add(
             MediaVariant(
@@ -811,78 +847,191 @@ def _spawn(target: Callable[..., None], *args: object) -> None:
         target(*args)  # tests run workers inline for determinism
 
 
+@dataclass
+class _Outcome:
+    """What a finished task leaves behind, to be saved in ONE short transaction.
+
+    A runner does its slow work (probes, ffmpeg, network) without writing anything, then
+    returns this: ``apply`` writes the result together with the task's final state, and is
+    run by :func:`_save_task_outcome` in a fresh session — retried if another writer holds
+    the lock — so neither half is ever saved without the other. ``after`` runs once that
+    commit landed: file cleanup and follow-up tasks.
+    """
+
+    apply: Callable[[Session, Task], None]
+    after: Callable[[sessionmaker[Session]], None] | None = None
+
+
+class _Replan(Exception):
+    """A scan's plan went stale (the library's folders changed meanwhile): plan again."""
+
+
+_SAVE_DEADLINE_S = 120.0  # how long a result keeps trying to reach the database
+_REPLANS_MAX = 5  # a library edited this often during one scan is re-queued instead
+
+_log = logging.getLogger(__name__)
+
+
+def _done(
+    message: str | None = None,
+    result: Callable[[Session], None] | None = None,
+    after: Callable[[sessionmaker[Session]], None] | None = None,
+) -> _Outcome:
+    def apply(session: Session, task: Task) -> None:
+        if result is not None:
+            result(session)
+        _mark_done(task, message)
+
+    return _Outcome(apply, after)
+
+
+def _save_task_outcome(
+    session_factory: sessionmaker[Session],
+    task_id: int,
+    apply: Callable[[Session, Task], None],
+) -> bool:
+    """Write ``apply`` (result + final state) in a fresh session and commit; on a lost race
+    for the write lock, back off and try again with another fresh session — the plan it
+    writes is plain data, so it applies the same every time. False once the deadline
+    passes. Raises :class:`_Cancelled` if the task is gone, and lets ``_Replan`` through."""
+    delay = 0.25
+    deadline = time.monotonic() + _SAVE_DEADLINE_S
+    while True:
+        try:
+            with session_factory() as session:
+                task = session.get(Task, task_id)
+                if task is None:
+                    raise _Cancelled()
+                apply(session, task)
+                session.commit()
+                return True
+        except OperationalError:
+            if time.monotonic() >= deadline:
+                _log.warning("task %s: result could not be saved (database busy)", task_id)
+                return False
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
+
+
 def _process_task(
     session_factory: sessionmaker[Session],
     task_id: int,
     output_dir: Path,
     registry: MetadataRegistry,
 ) -> None:
-    with session_factory() as session:
-        task = session.get(Task, task_id)
-        if task is None:
-            return
+    for _ in range(_REPLANS_MAX):
         try:
-            if task.type == TaskType.NORMALIZE:
-                _run_normalize_task(session, task, output_dir)
-            elif task.type == TaskType.PREPARE_VARIANT:
-                _run_prepare_variant_task(session, task, output_dir)
-            elif task.type == TaskType.SCAN:
-                _run_scan_task(session, task, output_dir)
-            elif task.type == TaskType.METADATA:
-                _run_metadata_task(session, task, registry)
-            elif task.type == TaskType.THUMBNAIL:
-                _run_thumbnail_task(session, task, output_dir)
-            elif task.type == TaskType.SUBTITLES:
-                _run_subtitles_task(session, task, output_dir)
-            elif task.type == TaskType.INTRO:
-                _run_intro_task(session, task)
+            with session_factory() as session:
+                task = session.get(Task, task_id)
+                if task is None:
+                    return
+                outcome = _run_task(session, task, output_dir, registry)
+                # Whatever the runner's session still holds must not block the save below
+                # (it would be this very worker's own write lock).
+                session.rollback()
+            if not _save_task_outcome(session_factory, task_id, outcome.apply):
+                _record_failure(session_factory, task_id, "database busy: result not saved")
+                return
+            if outcome.after is not None:
+                try:
+                    outcome.after(session_factory)
+                except Exception:  # the result is saved; a follow-up step must not undo it
+                    _log.exception("task %s: follow-up after the result failed", task_id)
+            return
+        except _Replan:
+            continue  # the folders changed while planning: plan again, same task
         except _Cancelled:
-            session.rollback()  # the task was deleted mid-run (library removed) — stop
+            return  # the task was deleted mid-run (library removed) — stop
         except Exception as exc:  # keep the worker alive; retry a few times then fail
-            session.rollback()  # the session may be dirty; make it usable before retrying
-            task = session.get(Task, task_id)
-            if task is None:
-                return  # task deleted (e.g. library removed) — nothing to record
-            task.attempts += 1
-            task.message = str(exc)[:200]
-            task.progress = 0
-            task.eta_seconds = None
-            task.pid = None
-            if task.attempts < _MAX_ATTEMPTS:
-                task.status = JobStatus.PENDING  # back in the queue for another try
-            else:
-                task.status = JobStatus.FAILED
-                task.finished_at = datetime.now(timezone.utc)
-            if (
-                task.type == TaskType.SCAN
-                and task.library_id is not None
-                and _consume_rescan_request(session, task.library_id)
-                and task.status == JobStatus.FAILED
-            ):
-                # A rescan was asked for meanwhile (e.g. a folder was added): it is a new
-                # request, not another retry of this failure, so it gets a fresh run.
-                _reset(task)
-                task.attempts = 0
-            with contextlib.suppress(Exception):
-                session.commit()
+            _record_failure(session_factory, task_id, str(exc))
+            return
+    _requeue(session_factory, task_id)
 
 
-def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> None:
+def _run_task(
+    session: Session, task: Task, output_dir: Path, registry: MetadataRegistry
+) -> _Outcome:
+    if task.type == TaskType.NORMALIZE:
+        return _run_normalize_task(session, task, output_dir)
+    if task.type == TaskType.PREPARE_VARIANT:
+        return _run_prepare_variant_task(session, task, output_dir)
+    if task.type == TaskType.SCAN:
+        return _run_scan_task(session, task, output_dir)
+    if task.type == TaskType.METADATA:
+        return _run_metadata_task(session, task, registry)
+    if task.type == TaskType.THUMBNAIL:
+        return _run_thumbnail_task(session, task, output_dir)
+    if task.type == TaskType.SUBTITLES:
+        return _run_subtitles_task(session, task, output_dir)
+    if task.type == TaskType.INTRO:
+        return _run_intro_task(session, task)
+    return _done("unknown task type")
+
+
+def _record_failure(session_factory: sessionmaker[Session], task_id: int, reason: str) -> None:
+    """Count a failed run: back in the queue for another try, or FAILED at the cap. Saved
+    like any result — fresh session, retried — so a task never stays RUNNING."""
+
+    def apply(session: Session, task: Task) -> None:
+        task.attempts += 1
+        task.message = reason[:200]
+        task.progress = 0
+        task.eta_seconds = None
+        task.pid = None
+        if task.attempts < _MAX_ATTEMPTS:
+            task.status = JobStatus.PENDING
+        else:
+            task.status = JobStatus.FAILED
+            task.finished_at = datetime.now(timezone.utc)
+        if (
+            task.type == TaskType.SCAN
+            and task.library_id is not None
+            and _consume_rescan_request(session, task.library_id)
+            and task.status == JobStatus.FAILED
+        ):
+            # A rescan was asked for meanwhile (e.g. a folder was added): it is a new
+            # request, not another retry of this failure, so it gets a fresh run.
+            _reset(task)
+            task.attempts = 0
+
+    with contextlib.suppress(_Cancelled):
+        _save_task_outcome(session_factory, task_id, apply)
+
+
+def _requeue(session_factory: sessionmaker[Session], task_id: int) -> None:
+    def apply(session: Session, task: Task) -> None:
+        _reset(task)
+        task.pid = None
+
+    with contextlib.suppress(_Cancelled):
+        _save_task_outcome(session_factory, task_id, apply)
+
+
+def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     media_file = task.media_file
     if media_file is None:
-        _finish(session, task, message="media gone")
-        return
+        return _done("media gone")
+    media_file_id = media_file.id
     if not should_normalize(media_file):
         # Nothing to do — already optimized, or the source is already Direct-Play.
         # Mark it ready (unless the source vanished) so the UI shows it as optimized.
-        if media_file.normalized_path or Path(media_file.path).is_file():
-            media_file.is_normalized = True
+        normalized = media_file.normalized_path
+        ready = bool(normalized) or Path(media_file.path).is_file()
         # Self-heal: an already-normalized file must have its web variant row so the
         # CompatibilitySelector can serve it (a pre-variant normalize wouldn't have one).
-        if media_file.normalized_path and Path(media_file.normalized_path).is_file():
-            record_web_variant(session, media_file, Path(media_file.normalized_path))
-        _finish(session, task, message="already optimized")
-        return
+        variant = Path(normalized) if normalized and Path(normalized).is_file() else None
+        source_fp = fingerprint(Path(media_file.path)) if variant is not None else None
+
+        def mark_ready(s: Session) -> None:
+            row = s.get(MediaFile, media_file_id)
+            if row is None:
+                return
+            if ready:
+                row.is_normalized = True
+            if variant is not None:
+                record_web_variant(s, row, variant, source_fp)
+
+        return _done("already optimized", mark_ready)
     task_id = task.id
     _start(session, task)
 
@@ -897,8 +1046,8 @@ def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> None:
 
     encoder = detect_h264_encoder()
     try:
-        normalize_media_file(
-            session, media_file, RemuxFirstPlanner(encoder),
+        output, source_fp = transcode_web(
+            media_file, RemuxFirstPlanner(encoder),
             output_dir=output_dir, on_progress=on_progress, on_start=on_start,
         )
     except RuntimeError:
@@ -912,13 +1061,24 @@ def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> None:
             raise _Cancelled() from None
         task.progress = 0
         session.commit()
-        normalize_media_file(
-            session, media_file, RemuxFirstPlanner("libx264"),
+        output, source_fp = transcode_web(
+            media_file, RemuxFirstPlanner("libx264"),
             output_dir=output_dir, on_progress=on_progress, on_start=on_start,
         )
-    if settings_store.get_bool(session, settings_store.DELETE_ORIGINAL):
-        _delete_original(session, media_file, output_dir.parent / "assets" / str(media_file.id))
-    _finish(session, task)
+
+    def record(s: Session) -> None:
+        row = s.get(MediaFile, media_file_id)
+        if row is not None:
+            record_normalized(s, row, output, source_fp)
+
+    delete_original = settings_store.get_bool(session, settings_store.DELETE_ORIGINAL)
+    assets = output_dir.parent / "assets" / str(media_file_id)
+
+    def after(session_factory: sessionmaker[Session]) -> None:
+        if delete_original:
+            _delete_original(session_factory, media_file_id, assets)
+
+    return _done(None, record, after)
 
 
 def _device_profile_for_task(session: Session, task: Task) -> CapabilityProfile | None:
@@ -927,16 +1087,14 @@ def _device_profile_for_task(session: Session, task: Task) -> CapabilityProfile 
     return parse_capabilities(json.loads(caps)) if caps else None
 
 
-def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) -> None:
+def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     """Build a surgical, device-specific variant for the task's device profile (plan §13)."""
     media_file = task.media_file
     if media_file is None or not Path(media_file.path).is_file():
-        _finish(session, task, message="source gone")
-        return
+        return _done("source gone")
     profile = _device_profile_for_task(session, task)
     if profile is None:
-        _finish(session, task, message="no device profile")  # device unpaired/wiped
-        return
+        return _done("no device profile")  # device unpaired/wiped
     source = Path(media_file.path)
     probe = probe_media(source) or {}
     encoder = detect_h264_encoder()
@@ -949,9 +1107,9 @@ def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) ->
     )
     ready = existing is not None and existing.status == VariantStatus.READY
     if ready and existing is not None and Path(existing.path).is_file():
-        _finish(session, task, message="already prepared")
-        return
+        return _done("already prepared")
     task_id = task.id
+    media_file_id = media_file.id
     _start(session, task)
 
     def on_progress(pct: int, eta: int | None) -> None:
@@ -987,73 +1145,113 @@ def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) ->
         soft_args, _ = DeviceVariantPlanner("libx264").plan(probe, profile)
         _ffmpeg_transcode(ffmpeg, source, soft_args, output, media_file.id, duration,
                           on_progress=on_progress, on_start=on_start, verify=verify)
-    record_variant(session, media_file, recipe_id, output, target)
-    session.commit()
-    _finish(session, task)
+    source_fp = fingerprint(source)  # a stat on the NAS: before the write, not inside it
+
+    def record(s: Session) -> None:
+        row = s.get(MediaFile, media_file_id)
+        if row is not None:
+            record_variant(s, row, recipe_id, output, target, source_fp)
+
+    return _done(None, record)
 
 
 def _commit_or_cancel(session: Session) -> None:
-    """Commit progress; if the row vanished (library deleted mid-run), abort cleanly."""
+    """Commit progress; if the row vanished (library deleted mid-run), abort cleanly.
+    Progress is best effort: losing a write-lock race skips this one update."""
     try:
         session.commit()
     except StaleDataError as exc:
         session.rollback()
         raise _Cancelled() from exc
-
-
-def _delete_original(session: Session, media_file: MediaFile, assets_dir: Path) -> None:
-    """Preserve subtitles/fonts, then send the original to the OS trash."""
-    source = Path(media_file.path)
-    if not source.is_file() or media_file.normalized_path is None:
-        return  # only delete once a verified mp4 exists
-    try:
-        preserve_embedded_assets(source, assets_dir)
-        send2trash(str(source))
-        media_file.original_deleted = True
-        session.commit()
-    except Exception:  # deletion is best-effort; never undo a successful normalize
+    except OperationalError:
         session.rollback()
 
 
-def _run_scan_task(session: Session, task: Task, output_dir: Path) -> None:
+def _delete_original(
+    session_factory: sessionmaker[Session], media_file_id: int, assets_dir: Path
+) -> None:
+    """Preserve subtitles/fonts, then send the original to the OS trash.
+
+    The trash can't be undone from here, so the intent is saved FIRST: if the flag never
+    reaches the database, the original is left alone (a later scan would otherwise see
+    it missing and drop the record together with the normalized mp4, the only copy left).
+    If the trash step fails after the flag was saved, the flag is put back; should that
+    write fail too, the next scan finds the original on disk and puts it back itself."""
+    with session_factory() as session:
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is None or media_file.normalized_path is None:
+            return  # only delete once a verified mp4 exists
+        source = Path(media_file.path)
+    if not source.is_file():
+        return
+    try:
+        preserve_embedded_assets(source, assets_dir)
+    except Exception:  # deletion is best-effort; never undo a successful normalize
+        return
+    if not _set_original_deleted(session_factory, media_file_id, True):
+        return
+    try:
+        send2trash(str(source))
+    except Exception:
+        _set_original_deleted(session_factory, media_file_id, False)
+
+
+def _set_original_deleted(
+    session_factory: sessionmaker[Session], media_file_id: int, value: bool
+) -> bool:
+    try:
+        with session_factory() as session:
+            media_file = session.get(MediaFile, media_file_id)
+            if media_file is None:
+                return False
+            media_file.original_deleted = value
+            session.commit()
+            return True
+    except OperationalError:
+        return False
+
+
+def _run_scan_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     library = task.library
     if library is None:
-        _finish(session, task, message="library gone")
-        return
+        return _done("library gone")
+    library_id = library.id
     # A request that arrived before this run starts is served by it — the folder list is
-    # read fresh inside scan_library — so clear the flag in the same commit that marks the
-    # task RUNNING. One raised while it runs sets it again and is picked up at the end.
-    _consume_rescan_request(session, library.id)
+    # read fresh while planning — so clear the flag in the same commit that marks the task
+    # RUNNING. One raised while it runs makes the plan stale (checked when it is applied).
+    _consume_rescan_request(session, library_id)
     _start(session, task)
     # output_dir is .../normalized; its parent is the data dir holding variants/assets/thumbs.
-    new_ids = scan_library(
+    plan = plan_scan(
         session, library, on_progress=_counter(session, task), data_dir=output_dir.parent
     )
-    # Chain: refresh metadata, extract missing thumbnails, normalize new files (if auto-on).
-    # NOTE: embedded subtitles are NOT bulk-extracted here — on a slow HDD NAS reading every
-    # file end-to-end thrashes the disk. They're warmed on demand (the episode you play) and
-    # for the look-ahead at playback (run_device_prefetch / prepare_browser_normalize) instead.
-    enqueue_metadata(session, library.id)
-    enqueue_thumbnail(session, library.id)
-    if settings_store.get_bool(session, settings_store.AUTO_DETECT_INTRO):
-        enqueue_intro(session, library.id)
-    if new_ids and settings_store.get_bool(session, settings_store.AUTO_NORMALIZE):
-        enqueue_normalize(session, new_ids)
-    _finish_scan(session, task, message=f"{len(new_ids)} added")
+    added: list[int] = []
 
+    def apply(s: Session, t: Task) -> None:
+        # The conditional UPDATE takes the write lock first, so no folder change can land
+        # between this check and the commit: one that did land makes the plan stale.
+        if _consume_rescan_request(s, library_id):
+            raise _Replan()
+        if t.status != JobStatus.RUNNING:
+            raise _Cancelled()
+        added[:] = apply_scan(s, plan)
+        _mark_done(t, f"{len(added)} added")
 
-def _finish_scan(session: Session, task: Task, *, message: str) -> None:
-    """Close a scan run — or, if a rescan was requested while it ran, put it straight
-    back in the queue. Consuming the flag and setting the task's state happen in one
-    commit, so there is no moment where the request is gone but nothing is queued."""
-    library_id = task.library_id
-    if library_id is not None and _consume_rescan_request(session, library_id):
-        _reset(task)
-        task.attempts = 0
-        task.pid = None
-        session.commit()
-        return
-    _finish(session, task, message=message)
+    def after(session_factory: sessionmaker[Session]) -> None:
+        remove_scan_artifacts(plan)
+        # Chain: refresh metadata, extract missing thumbnails, normalize new files (if
+        # auto-on). NOTE: embedded subtitles are NOT bulk-extracted here — on a slow HDD
+        # NAS reading every file end-to-end thrashes the disk. They're warmed on demand
+        # (the episode you play) and for the look-ahead at playback instead.
+        with session_factory() as s:
+            enqueue_metadata(s, library_id)
+            enqueue_thumbnail(s, library_id)
+            if settings_store.get_bool(s, settings_store.AUTO_DETECT_INTRO):
+                enqueue_intro(s, library_id)
+            if added and settings_store.get_bool(s, settings_store.AUTO_NORMALIZE):
+                enqueue_normalize(s, added)
+
+    return _Outcome(apply, after)
 
 
 def _consume_rescan_request(session: Session, library_id: int) -> bool:
@@ -1085,11 +1283,10 @@ def enqueue_requested_scans(session: Session) -> int:
     return queued
 
 
-def _run_metadata_task(session: Session, task: Task, registry: MetadataRegistry) -> None:
+def _run_metadata_task(session: Session, task: Task, registry: MetadataRegistry) -> _Outcome:
     library = task.library
     if library is None:
-        _finish(session, task, message="library gone")
-        return
+        return _done("library gone")
     _start(session, task)
     provider = registry.for_kind(library.kind)  # anime -> AniList, film/series -> TMDB
     extra_languages: tuple[str, ...] = ()
@@ -1106,15 +1303,13 @@ def _run_metadata_task(session: Session, task: Task, registry: MetadataRegistry)
         session, library, provider,
         on_progress=_counter(session, task), extra_languages=extra_languages,
     )
-    message = f"{updated} updated" + (f", {failed} failed" if failed else "")
-    _finish(session, task, message=message)
+    return _done(f"{updated} updated" + (f", {failed} failed" if failed else ""))
 
 
-def _run_thumbnail_task(session: Session, task: Task, output_dir: Path) -> None:
+def _run_thumbnail_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     library = task.library
     if library is None:
-        _finish(session, task, message="library gone")
-        return
+        return _done("library gone")
     _start(session, task)
     thumbs_dir = output_dir.parent / "thumbnails"
     episodes = list(
@@ -1138,14 +1333,16 @@ def _run_thumbnail_task(session: Session, task: Task, output_dir: Path) -> None:
         progress(index, len(pending))
         media_file = episode.media_files[0]
         out = thumbs_dir / f"{media_file.id}.jpg"
+        # The progress commit above leaves nothing pending, so the extraction (ffmpeg on
+        # the NAS) runs with no write transaction; the path is saved in its own short one.
         if extract_thumbnail(Path(media_file.path), out):
             episode.thumbnail_path = str(out)
             made += 1
             session.commit()
-    _finish(session, task, message=f"{made} thumbnails")
+    return _done(f"{made} thumbnails")
 
 
-def _run_subtitles_task(session: Session, task: Task, output_dir: Path) -> None:
+def _run_subtitles_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     """Pre-extract one episode's embedded subtitle tracks so the first playback hits a warm cache.
 
     Lazily demuxing on the first subtitle request (load_subtitle on the request path) made the
@@ -1155,13 +1352,11 @@ def _run_subtitles_task(session: Session, task: Task, output_dir: Path) -> None:
     """
     media_file = task.media_file
     if media_file is None:
-        _finish(session, task, message="file gone")
-        return
+        return _done("file gone")
     _start(session, task)
     path = Path(media_file.path)
     if media_file.original_deleted or not path.is_file():
-        _finish(session, task, message="source gone")
-        return
+        return _done("source gone")
     cache_dir = assets_dir(media_file.id, output_dir.parent)  # .../normalized -> data dir
     warmed = 0
     for track in discover_tracks_cached(path):
@@ -1173,7 +1368,7 @@ def _run_subtitles_task(session: Session, task: Task, output_dir: Path) -> None:
             continue
         if content.strip():
             warmed += 1
-    _finish(session, task, message=f"{warmed} subtitles")
+    return _done(f"{warmed} subtitles")
 
 
 _TRUNCATION_SLACK_S = 10.0  # a window shorter than a sibling's by this much is a suspect
@@ -1199,32 +1394,67 @@ def _intro_neighbours(session: Session, episode: Episode) -> list[Path]:
     return [Path(sibling.media_files[0].path) for sibling in with_files]
 
 
-def _run_intro_task(session: Session, task: Task) -> None:
+def _run_intro_task(session: Session, task: Task) -> _Outcome:
     media_file = task.media_file
     if media_file is None:
-        _finish(session, task, message="file gone")
-        return
+        return _done("file gone")
     _start(session, task)
     episode = media_file.episode
-    neighbours = _intro_neighbours(session, episode)
-    markers = detect_episode(Path(media_file.path), neighbours)
-    # Merge per side, so a retry that finds only one side never wipes the other
-    # (a re-run matches against different neighbours and is not deterministic).
-    if markers.intro_end is not None:
-        episode.intro_start, episode.intro_end = markers.intro_start, markers.intro_end
-    if markers.outro_start is not None:
-        episode.outro_start, episode.outro_end = markers.outro_start, markers.outro_end
-    episode.intro_checked = True  # detection ran; a settled season won't re-queue it
-    episode.detect_attempts += 1  # diagnostic run counter (how many times this episode ran)
-    _season_consistency(session, episode.season_id)
-    _fill_estimated_outros(session, episode.season_id)
+    # The whole detection — this episode's fingerprints, then the season-wide correction
+    # and estimation passes, which read audio and durations too — runs with autoflush off,
+    # so its marker edits stay in memory and no write transaction is held over the I/O.
+    # The edits are then read back as plain values and saved with the task's DONE.
+    with session.no_autoflush:
+        neighbours = _intro_neighbours(session, episode)
+        markers = detect_episode(Path(media_file.path), neighbours)
+        # Merge per side, so a retry that finds only one side never wipes the other
+        # (a re-run matches against different neighbours and is not deterministic).
+        if markers.intro_end is not None:
+            episode.intro_start, episode.intro_end = markers.intro_start, markers.intro_end
+        if markers.outro_start is not None:
+            episode.outro_start, episode.outro_end = markers.outro_start, markers.outro_end
+        episode.intro_checked = True  # detection ran; a settled season won't re-queue it
+        episode.detect_attempts += 1  # diagnostic run counter (how many times it ran)
+        _season_consistency(session, episode.season_id)
+        _fill_estimated_outros(session, episode.season_id)
     if markers.has_any():
         message = "marked"
     elif episode.outro_start is not None:
         message = "outro estimated"
     else:
         message = "no markers"
-    _finish(session, task, message=message)
+    changes = _episode_marker_changes(session)
+
+    def save(s: Session) -> None:
+        for episode_id, values in changes.items():
+            row = s.get(Episode, episode_id)
+            if row is not None:
+                for name, value in values.items():
+                    setattr(row, name, value)
+
+    return _done(message, save)
+
+
+_MARKER_FIELDS = (
+    "intro_start", "intro_end", "outro_start", "outro_end", "intro_checked", "detect_attempts",
+)
+
+
+def _episode_marker_changes(session: Session) -> dict[int, dict[str, object]]:
+    """The marker edits held in memory (no autoflush), as plain values per episode."""
+    changes: dict[int, dict[str, object]] = {}
+    for obj in session.dirty:
+        if not isinstance(obj, Episode):
+            continue
+        state = inspect(obj)
+        values = {
+            name: getattr(obj, name)
+            for name in _MARKER_FIELDS
+            if state.attrs[name].history.has_changes()
+        }
+        if values:
+            changes[obj.id] = values
+    return changes
 
 
 def _season_episodes(session: Session, season_id: int) -> list[Episode]:
@@ -1459,16 +1689,18 @@ def _counter(session: Session, task: Task) -> Callable[[int, int], None]:
     def on_progress(done: int, total: int) -> None:
         task.progress = int(done * 100 / total) if total else 100
         task.message = f"{done}/{total}"
-        session.commit()
+        try:
+            session.commit()
+        except OperationalError:
+            session.rollback()  # best effort: a lost write-lock race skips one update
 
     return on_progress
 
 
-def _finish(session: Session, task: Task, *, message: str | None = None) -> None:
+def _mark_done(task: Task, message: str | None = None) -> None:
     task.status = JobStatus.DONE
     task.progress = 100
     task.eta_seconds = None
     task.message = message
     task.pid = None
     task.finished_at = datetime.now(timezone.utc)
-    session.commit()

@@ -31,7 +31,13 @@ def enrich_library(
 ) -> tuple[int, int]:
     """Fetch metadata for the library's series. By default only not-yet-enriched ones;
     force=True re-fetches all (e.g. after the metadata schema grows). Returns
-    (updated, failed) — a provider outage on one series must not abort the rest."""
+    (updated, failed) — a provider outage on one series must not abort the rest.
+
+    Per series: everything is fetched first (the match, then its extra languages), with
+    nothing written; then the whole result is saved in one short transaction. A network
+    failure half-way therefore leaves the series untouched (still unmatched), so the next
+    run tries it again — instead of a matched series without its translations that no run
+    would ever revisit — and no write lock is held while the provider answers."""
     query = select(Series).where(Series.library_id == library.id)
     if not force:
         query = query.where(Series.external_id.is_(None))
@@ -44,10 +50,11 @@ def enrich_library(
             on_progress(index, total)
         try:
             metadata = provider.fetch(ParsedFields(title=series.title))
+            if metadata is None:
+                continue
+            localized = _fetch_localizations(provider, metadata.external_id, extra_languages)
         except httpx.HTTPError:
             failed += 1
-            continue
-        if metadata is None:
             continue
         series.external_id = metadata.external_id
         series.metadata_provider = metadata.provider
@@ -101,24 +108,25 @@ def enrich_library(
                         title = titles.get((1, episode.absolute_number))
                     if title is not None:
                         episode.title = title
-        _localize(session, provider, series, metadata.external_id, extra_languages)
+        _apply_localizations(series, *localized)
+        session.commit()  # this series' result, all of it at once
         updated += 1
     session.commit()
     return updated, failed
 
 
-def _localize(
-    session: Session,
-    provider: MetadataProvider,
-    series: Series,
-    external_id: str,
-    languages: tuple[str, ...],
-) -> None:
-    """Fetch the matched title in each extra language (by id, not re-search) and cache the
-    per-language fields on the row. The base/match language stays in the plain columns."""
-    series_i18n: dict[str, dict[str, str | None]] = {}
+SeriesI18n = dict[str, dict[str, str | None]]  # lang -> {"title", "description", "genres"}
+EpisodeI18n = dict[tuple[int, int], dict[str, str]]  # (season, number) -> {lang: title}
+
+
+def _fetch_localizations(
+    provider: MetadataProvider, external_id: str, languages: tuple[str, ...]
+) -> tuple[SeriesI18n, EpisodeI18n]:
+    """Fetch the matched title in each extra language (by id, not re-search). Network only:
+    nothing is written. The base/match language stays in the plain columns."""
+    series_i18n: SeriesI18n = {}
     # (season, number) -> {lang: title}
-    episode_i18n: dict[tuple[int, int], dict[str, str]] = {}
+    episode_i18n: EpisodeI18n = {}
     for lang in languages:
         localization = provider.with_language(lang).localize(external_id)
         if localization is None:
@@ -131,6 +139,13 @@ def _localize(
         for ep in localization.episodes:
             if ep.title:
                 episode_i18n.setdefault((ep.season_number, ep.number), {})[lang] = ep.title
+    return series_i18n, episode_i18n
+
+
+def _apply_localizations(
+    series: Series, series_i18n: SeriesI18n, episode_i18n: EpisodeI18n
+) -> None:
+    """Cache the fetched per-language fields on the rows (no I/O)."""
     series.i18n = series_i18n or None
     for season in series.seasons:
         for episode in season.episodes:
