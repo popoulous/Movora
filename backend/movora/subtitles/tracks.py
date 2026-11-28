@@ -106,7 +106,7 @@ def discover_sidecar(media_path: Path) -> list[SubtitleTrackInfo]:
         suffix = sibling.suffix.lower()
         if suffix not in SUBTITLE_EXTENSIONS or not sibling.is_file():
             continue
-        if not sibling.name.startswith(stem):
+        if not _belongs_to(sibling.name, stem):
             continue
         fmt = suffix.lstrip(".")
         language = _sidecar_language(sibling.name[len(stem) :])
@@ -117,6 +117,16 @@ def discover_sidecar(media_path: Path) -> list[SubtitleTrackInfo]:
             )
         )
     return tracks
+
+
+def _belongs_to(name: str, stem: str) -> bool:
+    """A subtitle file is the video's when its name is the WHOLE video stem followed by a
+    separator — "Show - 1.en.srt", "Show - 1 [en].srt" — not merely a name that starts
+    the same: "Show - 10.en.srt" begins with "Show - 1" but belongs to episode 10."""
+    if not name.startswith(stem):
+        return False
+    rest = name[len(stem) :]
+    return bool(rest) and not rest[0].isalnum()
 
 
 def _sidecar_language(rest: str) -> str | None:

@@ -153,3 +153,15 @@ def test_playback_fonts_and_font_endpoint(tmp_path: Path) -> None:
     # Missing or non-font names are rejected.
     assert client.get(f"/api/episodes/{episode_id}/fonts/nope.ttf").status_code == 404
     assert client.get(f"/api/episodes/{episode_id}/fonts/evil.exe").status_code == 404
+
+
+def test_a_sidecar_must_match_the_whole_video_name(tmp_path: Path) -> None:
+    """Episode 1 must not list episode 10's subtitles just because their names start alike."""
+    video = tmp_path / "Show - 1.mkv"
+    video.write_bytes(b"")
+    for name in ("Show - 1.en.srt", "Show - 1 [hu].ass", "Show - 10.en.srt", "Show - 1v2.srt"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+
+    names = {track.id.removeprefix("external:") for track in discover_tracks(video)}
+
+    assert names == {"Show - 1.en.srt", "Show - 1 [hu].ass"}
