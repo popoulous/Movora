@@ -305,6 +305,56 @@ def test_a_mount_change_during_the_walk_renumbers_nothing(
         assert _progress(session, b_files) == 77.0
 
 
+def _scripted_mounts(monkeypatch: pytest.MonkeyPatch, share: Path) -> list[int]:
+    """Mount ids handed out one per mount-table read; the last one repeats."""
+    ids = [40]
+
+    def reader() -> str:
+        mount_id = ids.pop(0) if len(ids) > 1 else ids[0]
+        return _mountinfo(share, "cifs", mount_id=mount_id)
+
+    _require_mounts(monkeypatch, [RequiredMount(share, "cifs")], reader)
+    return ids
+
+
+def _split_show(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    share = tmp_path / "share"
+    nas_root, local_root = share / "animek", tmp_path / "local"
+    first = _touch(nas_root / "Show" / "01 Arc A" / "Show - 01.mkv")
+    second = _touch(local_root / "Show" / "02 Arc B" / "Show - 01.mkv")
+    return share, nas_root, local_root, first, second
+
+
+@pytest.mark.parametrize(
+    "reads",
+    [
+        [40, 40, 41],  # changes only after the walk was confirmed (a late, third look)
+        [40, 41],  # changes right at the one confirming look
+    ],
+)
+def test_a_late_remount_never_hands_over_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reads: list[int]
+) -> None:
+    """Whichever look first sees the remount, the listing is either trusted for everything
+    or for nothing: never pruning skipped while the renumbering still runs on it."""
+    share, nas_root, local_root, first, second = _split_show(tmp_path)
+    ids = _scripted_mounts(monkeypatch, share)
+    with _session() as session:
+        library = _library(session, nas_root, local_root)
+        _scan(session, library)
+        _watch(session, first, 300.0)
+        _watch(session, second, 120.0)
+
+        first.unlink()  # season 1 deleted on the NAS...
+        ids[:] = reads  # ...and the share remounted around this scan
+        _scan(session, library)
+
+        assert _progress(session, second) == 120.0
+        if reads == [40, 41]:  # seen by the confirming look: the show is frozen
+            assert _slot(session, second) == ("Show", 2, 1)
+            assert _media(session, first) is not None
+
+
 def test_a_folder_taken_out_of_the_library_is_pruned_even_if_its_files_remain(
     tmp_path: Path,
 ) -> None:

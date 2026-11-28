@@ -105,12 +105,15 @@ def scan_library(
     parser = parser_for(library.kind)
     roots = _current_roots(session, library)
     walks = [_walk_root(root) for root in roots]
-    # Confirm each listing before anything is built on it: a share can come off (or be
-    # swapped for another mount) while it is walked, and a listing taken across such a
-    # change must neither renumber a show nor prune it.
+    # Confirm each listing once, before anything is built on it: a share can come off (or
+    # be swapped for another mount) while it is walked, and a listing taken across such a
+    # change must neither renumber a show nor prune it. This one answer decides all three
+    # — what is pruned, what is indexed, and which shows are frozen — so a change can't
+    # slip in between a check that freezes and a later one that only skips the prune.
     for walk in walks:
         if walk.healthy and not _listing_still_valid(walk):
             walk.healthy = False
+    prunable = [walk.root for walk in walks if walk.healthy]
     failed = [walk.root for walk in walks if not walk.healthy]
 
     indexed = _library_media_files(session, library.id)
@@ -127,7 +130,6 @@ def scan_library(
     # the season moving up into it. Its row stays until the end of the scan, though — a
     # file that was merely renamed lands back on it and keeps its watch progress.
     on_disk = {str(path) for walk in walks if walk.healthy for path in walk.files}
-    prunable = [walk.root for walk in walks if _listing_still_valid(walk)]
     _prune_missing(session, library.id, roots, prunable, on_disk, data_dir)
     session.expire_all()  # drop the pruned files from the loaded episodes' collections
 
