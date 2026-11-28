@@ -888,3 +888,109 @@ def test_watch_history_survives_the_worker_rework(
 
         state = session.scalar(select(WatchState).where(WatchState.episode_id == media.episode_id))
         assert state is not None and state.position_seconds == 77.0
+
+
+# --- a run's result belongs to that run only ---------------------------------------------
+
+
+def test_a_cancelled_runs_result_never_lands_on_a_new_task(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The intro run is cancelled (its row deleted) and SQLite hands the freed id to a new
+    thumbnail task: the old run's markers and DONE must not land on it."""
+    media_id, task_id = _intro_season(factory, tmp_path)
+
+    def detect(*_a: Any) -> Markers:
+        with factory() as session:
+            task = session.get(Task, task_id)
+            assert task is not None
+            library_id = session.scalars(select(Library.id)).one()
+            session.delete(task)  # cancelled from the Tasks view
+            session.flush()
+            session.add(Task(id=task_id, type=TaskType.THUMBNAIL, library_id=library_id))
+            session.commit()
+        return Markers(intro_start=1.0, intro_end=90.0)
+
+    monkeypatch.setattr(normalize_module, "detect_episode", detect)
+    monkeypatch.setattr(normalize_module, "intro_duration", lambda *_a: 1420.0)
+    _quiet_season_passes(monkeypatch, None)
+    _run(factory, task_id, tmp_path)
+
+    with factory() as session:
+        task = session.get(Task, task_id)
+        assert task is not None and task.type == TaskType.THUMBNAIL
+        assert task.status == JobStatus.PENDING  # still to run, not marked done
+        assert cast_episode(session, media_id).intro_end is None
+
+
+def test_a_task_never_stays_running_even_when_saving_loses_for_a_long_while(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the result's deadline the run is recorded as failed — and that last word keeps
+    trying until it lands, so the task goes back to the queue instead of hanging RUNNING."""
+    monkeypatch.setattr(normalize_module, "_SAVE_DEADLINE_S", 0.5)
+    _, task_id = _intro_season(factory, tmp_path)
+    other = HeldLock(tmp_path / "lock.db")
+
+    def detect(*_a: Any) -> Markers:
+        other.take()
+        other.release_after(3.0)  # outlasts the result's deadline
+        return Markers(intro_start=1.0, intro_end=90.0)
+
+    monkeypatch.setattr(normalize_module, "detect_episode", detect)
+    monkeypatch.setattr(normalize_module, "intro_duration", lambda *_a: 1420.0)
+    _quiet_season_passes(monkeypatch, None)
+    _run(factory, task_id, tmp_path)
+
+    with factory() as session:
+        task = session.get(Task, task_id)
+        assert task is not None
+        assert task.status == JobStatus.PENDING and task.attempts == 1
+        assert "database busy" in (task.message or "")
+
+
+def test_post_scan_follow_ups_are_saved_with_the_scan(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Saved apart, a lost race after the scan's commit dropped the new file's normalize for
+    good (the next scan finds nothing new). Saved together, they land together."""
+    from movora import settings_store
+
+    root = tmp_path / "lib"
+    _touch(root / "Show" / "Show - 01.mkv")
+    library_id = _library(factory, root)
+    with factory() as session:
+        settings_store.set_bool(session, settings_store.AUTO_NORMALIZE, True)
+        session.commit()
+    monkeypatch.setattr(scanner_module, "probe_container_title", lambda _p: None)
+    _run(factory, _task(factory, type=TaskType.SCAN, library_id=library_id), tmp_path)
+
+    late = _touch(root / "Show" / "Show - 02.mkv")
+    other = HeldLock(tmp_path / "lock.db")
+    real_cleanup = scanner_module.remove_scan_artifacts
+
+    def cleanup_while_someone_writes(plan: Any) -> None:
+        # Right after the scan's commit a writer takes the lock — exactly when follow-ups
+        # saved on their own would be queued.
+        other.take()
+        other.release_after(1.0)
+        real_cleanup(plan)
+
+    monkeypatch.setattr(normalize_module, "remove_scan_artifacts", cleanup_while_someone_writes)
+    task_id = _task(factory, type=TaskType.SCAN, library_id=library_id)
+    _run(factory, task_id, tmp_path)
+
+    assert _status(factory, task_id) == JobStatus.DONE
+    with factory() as session:
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(late)))
+        assert media is not None
+        normalize = session.scalar(
+            select(Task).where(Task.type == TaskType.NORMALIZE, Task.media_file_id == media.id)
+        )
+        assert normalize is not None and normalize.status == JobStatus.PENDING

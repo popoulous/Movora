@@ -696,7 +696,7 @@ def _scan_task(factory: sessionmaker[Session], root: Path) -> tuple[int, int]:
         library = Library(path=str(root), name="A", kind=LibraryKind.ANIME)
         session.add(library)
         session.flush()
-        task = Task(type=TaskType.SCAN, library_id=library.id, status=JobStatus.RUNNING)
+        task = Task(type=TaskType.SCAN, library_id=library.id)
         session.add(task)
         session.commit()
         return library.id, task.id

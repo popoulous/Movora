@@ -422,6 +422,9 @@ class Task(Base):
     progress: Mapped[int] = mapped_column(default=0)  # 0-100
     attempts: Mapped[int] = mapped_column(default=0)  # for bounded auto-retry
     pid: Mapped[int | None] = mapped_column(default=None)  # ffmpeg pid while running
+    # Set by the worker when it picks the task up; a run's result is saved only onto the run
+    # it belongs to — never onto a row that was re-queued or deleted and re-created meanwhile.
+    run_token: Mapped[str | None] = mapped_column(default=None)
     eta_seconds: Mapped[int | None] = mapped_column(default=None)
     message: Mapped[str | None] = mapped_column(default=None)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())

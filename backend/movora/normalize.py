@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -439,7 +440,7 @@ def enqueue_scan_all(session: Session) -> int:
     return len(library_ids)
 
 
-def enqueue_metadata(session: Session, library_id: int) -> None:
+def enqueue_metadata(session: Session, library_id: int, *, commit: bool = True) -> None:
     if _has_active_library_task(session, library_id, TaskType.METADATA):
         return
     # Reuse the library's newest finished/failed row (and sweep older leftovers) so the
@@ -460,15 +461,17 @@ def enqueue_metadata(session: Session, library_id: int) -> None:
         session.add(
             Task(type=TaskType.METADATA, library_id=library_id, priority=PRIORITY_METADATA)
         )
-    session.commit()
+    if commit:
+        session.commit()
 
 
-def enqueue_thumbnail(session: Session, library_id: int) -> None:
+def enqueue_thumbnail(session: Session, library_id: int, *, commit: bool = True) -> None:
     if not _has_active_library_task(session, library_id, TaskType.THUMBNAIL):
         session.add(
             Task(type=TaskType.THUMBNAIL, library_id=library_id, priority=PRIORITY_THUMBNAIL)
         )
-        session.commit()
+        if commit:
+            session.commit()
 
 
 def enqueue_subtitle(
@@ -512,7 +515,7 @@ def enqueue_subtitle(
     return True
 
 
-def enqueue_intro(session: Session, library_id: int) -> int:
+def enqueue_intro(session: Session, library_id: int, *, commit: bool = True) -> int:
     """Queue per-episode intro/outro detection. Detection is deterministic and the
     season pass converges within one run, so re-running it on unchanged data is pure
     waste — an episode is only (re-)queued when something it could match against
@@ -587,12 +590,17 @@ def enqueue_intro(session: Session, library_id: int) -> int:
             Task(type=TaskType.INTRO, media_file_id=media_file_id, priority=PRIORITY_INTRO)
         )
         queued += 1
-    session.commit()
+    if commit:
+        session.commit()
     return queued
 
 
 def enqueue_normalize(
-    session: Session, media_file_ids: list[int], priority: int = PRIORITY_NORMALIZE
+    session: Session,
+    media_file_ids: list[int],
+    priority: int = PRIORITY_NORMALIZE,
+    *,
+    commit: bool = True,
 ) -> int:
     """Queue normalize Tasks, skipping active/already-optimized files and retrying failed.
 
@@ -642,7 +650,8 @@ def enqueue_normalize(
                     Task(type=TaskType.NORMALIZE, media_file_id=media_file_id, priority=priority)
                 )
             queued += 1
-    session.commit()
+    if commit:
+        session.commit()
     return queued
 
 
@@ -888,27 +897,56 @@ def _done(
 def _save_task_outcome(
     session_factory: sessionmaker[Session],
     task_id: int,
+    token: str,
     apply: Callable[[Session, Task], None],
+    *,
+    deadline_s: float | None = None,
 ) -> bool:
     """Write ``apply`` (result + final state) in a fresh session and commit; on a lost race
     for the write lock, back off and try again with another fresh session — the plan it
-    writes is plain data, so it applies the same every time. False once the deadline
-    passes. Raises :class:`_Cancelled` if the task is gone, and lets ``_Replan`` through."""
+    writes is plain data, so it applies the same every time.
+
+    Only onto the run it belongs to: if the row is gone, or is no longer this run (it was
+    deleted and its id handed to a new task, or re-queued meanwhile), raises
+    :class:`_Cancelled` and writes nothing. ``deadline_s`` bounds the retrying (default:
+    the result deadline; :func:`_record_failure` passes ``inf``). Lets ``_Replan``
+    through. False once the deadline passes."""
     delay = 0.25
-    deadline = time.monotonic() + _SAVE_DEADLINE_S
+    limit = _SAVE_DEADLINE_S if deadline_s is None else deadline_s
+    deadline = time.monotonic() + limit
     while True:
         try:
             with session_factory() as session:
                 task = session.get(Task, task_id)
-                if task is None:
+                if task is None or task.run_token != token:
                     raise _Cancelled()
                 apply(session, task)
                 session.commit()
                 return True
         except OperationalError:
             if time.monotonic() >= deadline:
-                _log.warning("task %s: result could not be saved (database busy)", task_id)
+                _log.warning("task %s: could not be saved (database busy)", task_id)
                 return False
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
+
+
+def _claim(session_factory: sessionmaker[Session], task_id: int) -> str | None:
+    """Mark the task as this run's (a fresh token) before any work starts. Retried until it
+    lands: a worker that can't even claim its task simply waits for the database."""
+    token = uuid.uuid4().hex
+    delay = 0.25
+    while True:
+        try:
+            with session_factory() as session:
+                task = session.get(Task, task_id)
+                if task is None or task.status != JobStatus.PENDING:
+                    return None  # taken, finished or deleted since it was picked
+                task.run_token = token
+                task.status = JobStatus.RUNNING
+                session.commit()
+                return token
+        except OperationalError:
             time.sleep(delay)
             delay = min(delay * 2, 5.0)
 
@@ -919,33 +957,36 @@ def _process_task(
     output_dir: Path,
     registry: MetadataRegistry,
 ) -> None:
+    token = _claim(session_factory, task_id)
+    if token is None:
+        return
     for _ in range(_REPLANS_MAX):
         try:
             with session_factory() as session:
                 task = session.get(Task, task_id)
-                if task is None:
+                if task is None or task.run_token != token:
                     return
                 outcome = _run_task(session, task, output_dir, registry)
                 # Whatever the runner's session still holds must not block the save below
                 # (it would be this very worker's own write lock).
                 session.rollback()
-            if not _save_task_outcome(session_factory, task_id, outcome.apply):
-                _record_failure(session_factory, task_id, "database busy: result not saved")
+            if not _save_task_outcome(session_factory, task_id, token, outcome.apply):
+                _record_failure(session_factory, task_id, token, "database busy: not saved")
                 return
             if outcome.after is not None:
                 try:
                     outcome.after(session_factory)
-                except Exception:  # the result is saved; a follow-up step must not undo it
-                    _log.exception("task %s: follow-up after the result failed", task_id)
+                except Exception:  # the result is saved; a cleanup step must not undo it
+                    _log.exception("task %s: cleanup after the result failed", task_id)
             return
         except _Replan:
             continue  # the folders changed while planning: plan again, same task
         except _Cancelled:
-            return  # the task was deleted mid-run (library removed) — stop
+            return  # the task was deleted or replaced mid-run — its result belongs nowhere
         except Exception as exc:  # keep the worker alive; retry a few times then fail
-            _record_failure(session_factory, task_id, str(exc))
+            _record_failure(session_factory, task_id, token, str(exc))
             return
-    _requeue(session_factory, task_id)
+    _requeue(session_factory, task_id, token)
 
 
 def _run_task(
@@ -968,9 +1009,13 @@ def _run_task(
     return _done("unknown task type")
 
 
-def _record_failure(session_factory: sessionmaker[Session], task_id: int, reason: str) -> None:
+def _record_failure(
+    session_factory: sessionmaker[Session], task_id: int, token: str, reason: str
+) -> None:
     """Count a failed run: back in the queue for another try, or FAILED at the cap. Saved
-    like any result — fresh session, retried — so a task never stays RUNNING."""
+    like any result — fresh session — but retried with NO deadline: this is the last word
+    on the run, and giving up here is what would leave the task RUNNING for good. The
+    worker is serial, so waiting for the database holds up nothing that could proceed."""
 
     def apply(session: Session, task: Task) -> None:
         task.attempts += 1
@@ -995,16 +1040,16 @@ def _record_failure(session_factory: sessionmaker[Session], task_id: int, reason
             task.attempts = 0
 
     with contextlib.suppress(_Cancelled):
-        _save_task_outcome(session_factory, task_id, apply)
+        _save_task_outcome(session_factory, task_id, token, apply, deadline_s=float("inf"))
 
 
-def _requeue(session_factory: sessionmaker[Session], task_id: int) -> None:
+def _requeue(session_factory: sessionmaker[Session], task_id: int, token: str) -> None:
     def apply(session: Session, task: Task) -> None:
         _reset(task)
         task.pid = None
 
     with contextlib.suppress(_Cancelled):
-        _save_task_outcome(session_factory, task_id, apply)
+        _save_task_outcome(session_factory, task_id, token, apply, deadline_s=float("inf"))
 
 
 def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
@@ -1235,21 +1280,23 @@ def _run_scan_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
         if t.status != JobStatus.RUNNING:
             raise _Cancelled()
         added[:] = apply_scan(s, plan)
+        # Chain, in the SAME transaction as the scan's result: refresh metadata, extract
+        # missing thumbnails, normalize new files (if auto-on). Saved apart, a lost race
+        # after the scan's commit would drop the follow-ups for good — the next scan finds
+        # nothing new, so it never queues them again. NOTE: embedded subtitles are NOT
+        # bulk-extracted here — on a slow HDD NAS reading every file end-to-end thrashes
+        # the disk. They're warmed on demand (the episode you play) and for the look-ahead.
+        s.flush()
+        enqueue_metadata(s, library_id, commit=False)
+        enqueue_thumbnail(s, library_id, commit=False)
+        if settings_store.get_bool(s, settings_store.AUTO_DETECT_INTRO):
+            enqueue_intro(s, library_id, commit=False)
+        if added and settings_store.get_bool(s, settings_store.AUTO_NORMALIZE):
+            enqueue_normalize(s, added, commit=False)
         _mark_done(t, f"{len(added)} added")
 
     def after(session_factory: sessionmaker[Session]) -> None:
         remove_scan_artifacts(plan)
-        # Chain: refresh metadata, extract missing thumbnails, normalize new files (if
-        # auto-on). NOTE: embedded subtitles are NOT bulk-extracted here — on a slow HDD
-        # NAS reading every file end-to-end thrashes the disk. They're warmed on demand
-        # (the episode you play) and for the look-ahead at playback instead.
-        with session_factory() as s:
-            enqueue_metadata(s, library_id)
-            enqueue_thumbnail(s, library_id)
-            if settings_store.get_bool(s, settings_store.AUTO_DETECT_INTRO):
-                enqueue_intro(s, library_id)
-            if added and settings_store.get_bool(s, settings_store.AUTO_NORMALIZE):
-                enqueue_normalize(s, added)
 
     return _Outcome(apply, after)
 
