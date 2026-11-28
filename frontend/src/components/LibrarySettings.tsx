@@ -48,7 +48,16 @@ export function LibrarySettings({
   onFoldersChanged,
 }: Props): JSX.Element {
   const { t } = useTranslation();
-  const [current, setCurrent] = useState<Library>(library);
+  // The folder list follows the page's library, which is re-fetched periodically, so a
+  // disk coming back turns its dot green while the dialog is open. The answer of an
+  // add/remove shows at once and holds only until the next fresh copy arrives.
+  const [justChanged, setJustChanged] = useState<Library | null>(null);
+  const [seenLibrary, setSeenLibrary] = useState(library);
+  if (seenLibrary !== library) {
+    setSeenLibrary(library);
+    setJustChanged(null);
+  }
+  const current = justChanged ?? library;
   const [name, setName] = useState(library.name);
   const [kind, setKind] = useState<LibraryKind>(library.kind);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -64,7 +73,7 @@ export function LibrarySettings({
   };
 
   const changed = (updated: Library): void => {
-    setCurrent(updated);
+    setJustChanged(updated);
     setError(null);
     onFoldersChanged();
   };
