@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   backend:
+    timeout-minutes: 20  # a hang fails in minutes, not after GitHub's 6 h default
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -33,6 +34,7 @@ jobs:
         run: pytest
 
   frontend:
+    timeout-minutes: 20  # a hang fails in minutes, not after GitHub's 6 h default
     # Pinned: ubuntu-latest moved to 26.04, where Playwright can't install Chromium yet.
     runs-on: ubuntu-24.04
     defaults:
@@ -57,6 +59,7 @@ jobs:
         run: npm run e2e
 
   docker:
+    timeout-minutes: 20  # a hang fails in minutes, not after GitHub's 6 h default
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
