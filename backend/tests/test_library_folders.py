@@ -228,6 +228,83 @@ def test_a_season_shift_on_one_disk_keeps_every_episodes_progress(tmp_path: Path
         assert _progress(session, third) == 900.0
 
 
+def test_deleting_an_earlier_season_keeps_each_later_seasons_own_progress(
+    tmp_path: Path,
+) -> None:
+    """The deleted season's emptied episode must not hold its slot against the season
+    moving up into it — that fell back to file moves and handed over its progress."""
+    root = tmp_path / "lib"
+    first = _touch(root / "Show" / "01 Arc A" / "Show - 01.mkv")
+    second = _touch(root / "Show" / "02 Arc B" / "Show - 01.mkv")
+    third = _touch(root / "Show" / "03 Arc C" / "Show - 01.mkv")
+    with _session() as session:
+        library = _library(session, root)
+        _scan(session, library)
+        _watch(session, first, 300.0)
+        _watch(session, second, 120.0)
+        _watch(session, third, 60.0)
+
+        first.unlink()
+        first.parent.rmdir()
+        _scan(session, library)
+
+        assert _slot(session, second) == ("Show", 1, 1)
+        assert _slot(session, third) == ("Show", 2, 1)
+        assert _progress(session, second) == 120.0
+        assert _progress(session, third) == 60.0
+        deleted_progress = select(WatchState).where(WatchState.position_seconds == 300.0)
+        assert session.scalar(deleted_progress) is None
+
+
+def test_a_renamed_file_keeps_its_episodes_progress(tmp_path: Path) -> None:
+    root = tmp_path / "lib"
+    old_name = _touch(root / "Show" / "Show - 01.mkv")
+    with _session() as session:
+        library = _library(session, root)
+        _scan(session, library)
+        _watch(session, old_name, 456.0)
+
+        new_name = old_name.with_name("Show - 01 v2.mkv")
+        old_name.rename(new_name)
+        _scan(session, library)
+
+        assert _media(session, old_name) is None
+        assert _progress(session, new_name) == 456.0
+
+
+def test_a_mount_change_during_the_walk_renumbers_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listing taken across a remount is not trusted for placing files either: the show
+    with files there is frozen, even where its other folders sit on a healthy disk."""
+    share = tmp_path / "share"
+    nas_root, local_root = share / "animek", tmp_path / "local"
+    a_files = _touch(nas_root / "Show" / "01 Arc A" / "Show - 01.mkv")
+    b_files = _touch(local_root / "Show" / "02 Arc B" / "Show - 01.mkv")
+    reads = {"count": 0, "stable": True}
+
+    def reader() -> str:
+        reads["count"] += 1
+        mount_id = 40 if reads["stable"] else 40 + reads["count"]
+        return _mountinfo(share, "cifs", mount_id=mount_id)
+
+    _require_mounts(monkeypatch, [RequiredMount(share, "cifs")], reader)
+    with _session() as session:
+        library = _library(session, nas_root, local_root)
+        _scan(session, library)
+        assert _slot(session, b_files) == ("Show", 2, 1)
+        _watch(session, b_files, 77.0)
+
+        reads["stable"] = False  # remounted while it is walked
+        early = _touch(local_root / "Show" / "00 Arc Z" / "Show - 01.mkv")
+        _scan(session, library)
+
+        assert _slot(session, a_files) == ("Show", 1, 1)
+        assert _slot(session, b_files) == ("Show", 2, 1)
+        assert _media(session, early) is None
+        assert _progress(session, b_files) == 77.0
+
+
 def test_a_folder_taken_out_of_the_library_is_pruned_even_if_its_files_remain(
     tmp_path: Path,
 ) -> None:
@@ -388,17 +465,20 @@ def test_a_remount_during_the_walk_skips_the_prune(
     root = share / "animek"
     gone = _touch(root / "Show" / "Show - 01.mkv")
     _touch(root / "Show" / "Show - 02.mkv")
-    reads = {"count": 0}
+    reads = {"count": 0, "stable": True}
 
     def reader() -> str:
         reads["count"] += 1
-        return _mountinfo(share, "cifs", mount_id=40 + reads["count"])  # new id every look
+        mount_id = 40 if reads["stable"] else 40 + reads["count"]  # new id every look
+        return _mountinfo(share, "cifs", mount_id=mount_id)
 
     _require_mounts(monkeypatch, [RequiredMount(share, "cifs")], reader)
     with _session() as session:
         library = _library(session, root)
         _scan(session, library)
+        assert _media(session, gone) is not None
         gone.unlink()
+        reads["stable"] = False
         _scan(session, library)
         assert _media(session, gone) is not None
 
