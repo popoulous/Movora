@@ -567,29 +567,60 @@ def _home_series(overview: SeriesOverview, lang: str | None = None) -> HomeSerie
     )
 
 
+_SEARCH_LIMIT = 30
+
+
+def _translated_title_matches(series: Series, needle: str) -> bool:
+    for fields in (series.i18n or {}).values():
+        title = fields.get("title") if isinstance(fields, dict) else None
+        if isinstance(title, str) and needle in title.casefold():
+            return True
+    return False
+
+
 @router.get("/search", response_model=list[SearchResult])
 def search(
     q: str, session: SessionDep, user: CurrentUserDep, lang: str | None = None
 ) -> list[SearchResult]:
-    """Find series in the user's libraries by any of their titles (romaji/display/native)."""
+    """Find series in the user's libraries by any of their titles: romaji, display, native
+    — and the translated titles the UI shows in other languages."""
     query = q.strip()
     if len(query) < 2:
         return []
     pattern = f"%{query}%"
-    matches = session.scalars(
-        select(Series)
-        .options(selectinload(Series.library))
-        .where(
-            Series.library_id.in_(accessible_library_ids(session, user)),
-            or_(
-                Series.title.ilike(pattern),
-                Series.display_title.ilike(pattern),
-                Series.native_title.ilike(pattern),
-            ),
+    allowed = accessible_library_ids(session, user)
+    matches = list(
+        session.scalars(
+            select(Series)
+            .options(selectinload(Series.library))
+            .where(
+                Series.library_id.in_(allowed),
+                or_(
+                    Series.title.ilike(pattern),
+                    Series.display_title.ilike(pattern),
+                    Series.native_title.ilike(pattern),
+                ),
+            )
+            .order_by(Series.display_title, Series.title)
+            .limit(_SEARCH_LIMIT)
         )
-        .order_by(Series.display_title, Series.title)
-        .limit(30)
     )
+    if len(matches) < _SEARCH_LIMIT:
+        # Translated titles live in a JSON column (per language, next to descriptions), so
+        # they are compared here — titles only, case-folded, which also handles accented
+        # letters that SQLite's ILIKE only folds for ASCII.
+        needle = query.casefold()
+        found = {series.id for series in matches}
+        for series in session.scalars(
+            select(Series)
+            .options(selectinload(Series.library))
+            .where(Series.library_id.in_(allowed), Series.i18n.is_not(None))
+            .order_by(Series.display_title, Series.title)
+        ):
+            if series.id not in found and _translated_title_matches(series, needle):
+                matches.append(series)
+                if len(matches) >= _SEARCH_LIMIT:
+                    break
     return [
         SearchResult(
             id=series.id,

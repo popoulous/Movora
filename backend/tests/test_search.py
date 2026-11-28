@@ -32,3 +32,29 @@ def test_search_matches_titles_across_libraries(tmp_path: Path) -> None:
     # Too short / no match -> empty.
     assert client.get("/api/search", params={"q": "a"}).json() == []
     assert client.get("/api/search", params={"q": "zzzz"}).json() == []
+
+
+def test_search_finds_the_translated_title_the_ui_shows(tmp_path: Path) -> None:
+    """On a Hungarian UI the series shows its Hungarian title — searching for it has to
+    find it, accents and case included."""
+    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    client = TestClient(app)
+    with app.state.session_factory() as session:
+        library = Library(path="/a", name="A", kind=LibraryKind.SERIES)
+        session.add(library)
+        session.flush()
+        session.add(
+            Series(
+                title="Friends",
+                display_title="Friends",
+                library=library,
+                i18n={"hu": {"title": "Jóbarátok", "description": "Hat barát.", "genres": None}},
+            )
+        )
+        session.commit()
+
+    assert [r["title"] for r in client.get("/api/search", params={"q": "JÓBARÁT"}).json()] == [
+        "Friends"
+    ]
+    # Titles only: words from a translated description are no match.
+    assert client.get("/api/search", params={"q": "barát."}).json() == []
