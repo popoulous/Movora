@@ -994,3 +994,97 @@ def test_post_scan_follow_ups_are_saved_with_the_scan(
             select(Task).where(Task.type == TaskType.NORMALIZE, Task.media_file_id == media.id)
         )
         assert normalize is not None and normalize.status == JobStatus.PENDING
+
+
+def test_the_run_check_and_the_save_cannot_be_split(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the save has checked that the row is still this run's, nobody can replace the
+    row before the commit: the check is the first write and holds the lock."""
+    _, task_id = _intro_season(factory, tmp_path)
+    monkeypatch.setattr(normalize_module, "detect_episode", lambda *_a: Markers())
+    monkeypatch.setattr(normalize_module, "intro_duration", lambda *_a: None)
+    _quiet_season_passes(monkeypatch, None)
+    real_mark_done = normalize_module._mark_done
+    attempts: list[str] = []
+
+    def mark_done_while_someone_replaces_the_task(task: Task, message: str | None = None) -> None:
+        other = sqlite3.connect(tmp_path / "lock.db", timeout=0)
+        try:
+            other.execute("DELETE FROM task WHERE id = ?", (task_id,))
+            other.commit()
+            attempts.append("replaced")
+        except sqlite3.OperationalError:
+            attempts.append("blocked")
+        finally:
+            other.close()
+        real_mark_done(task, message)
+
+    monkeypatch.setattr(normalize_module, "_mark_done", mark_done_while_someone_replaces_the_task)
+    _run(factory, task_id, tmp_path)
+
+    assert attempts == ["blocked"]
+    assert _status(factory, task_id) == JobStatus.DONE
+
+
+def test_progress_and_pid_never_land_on_a_replacement_task(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (media_id,) = _one_episode(factory, tmp_path)
+    task_id = _task(factory, type=TaskType.NORMALIZE, media_file_id=media_id)
+
+    def transcode(
+        media_file: MediaFile,
+        *_a: Any,
+        on_progress: Callable[[int, int | None], None],
+        on_start: Callable[[int], None],
+        **_k: Any,
+    ) -> tuple[Path, str | None]:
+        with factory() as session:  # cancelled, and the id handed to a new task
+            task = session.get(Task, task_id)
+            assert task is not None
+            library_id = session.scalars(select(Library.id)).one()
+            session.delete(task)
+            session.flush()
+            session.add(Task(id=task_id, type=TaskType.THUMBNAIL, library_id=library_id))
+            session.commit()
+        on_start(4321)  # the old transcode reports in...
+        on_progress(50, 10)
+        raise AssertionError("a replaced run must stop at its first report")
+
+    monkeypatch.setattr(normalize_module, "should_normalize", lambda _m: True)
+    monkeypatch.setattr(normalize_module, "detect_h264_encoder", lambda: "libx264")
+    monkeypatch.setattr(normalize_module, "transcode_web", transcode)
+    _run(factory, task_id, tmp_path)
+
+    with factory() as session:
+        task = session.get(Task, task_id)
+        assert task is not None and task.type == TaskType.THUMBNAIL
+        assert (task.status, task.progress, task.pid) == (JobStatus.PENDING, 0, None)
+
+
+def test_a_database_that_rejects_writes_stops_the_worker_instead_of_spinning(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> None:
+    """Endless retrying is for a lock that will be released. A read-only database never
+    will: the worker has to stop, not hold the queue forever."""
+    from sqlalchemy import create_engine
+
+    task_id = _task(factory, type=TaskType.THUMBNAIL)
+    read_only = create_engine(
+        f"sqlite:///file:{(tmp_path / 'lock.db').as_posix()}?mode=ro&uri=true"
+    )
+    worker = threading.Thread(
+        target=normalize_module.run_worker,
+        args=(create_session_factory(read_only), tmp_path / "data" / "normalized", None),
+        daemon=True,  # a spinning worker must not keep the test process alive
+    )
+    worker.start()
+    worker.join(15)
+    assert not worker.is_alive()
+    assert _status(factory, task_id) == JobStatus.PENDING
+    read_only.dispose()

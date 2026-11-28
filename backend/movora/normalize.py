@@ -33,7 +33,6 @@ from send2trash import send2trash
 from sqlalchemy import inspect, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
-from sqlalchemy.orm.exc import StaleDataError
 
 from movora import settings_store
 from movora.artifacts import assets_dir
@@ -824,6 +823,11 @@ def run_worker(
             return  # already draining; that worker re-checks after it lets go
         try:
             _drain(session_factory, output_dir, registry)
+        except OperationalError:
+            # Not a lock (those are waited out): the database can't take writes at all.
+            # Stop rather than spin on the queue; the next start picks it up again.
+            _log.exception("worker stopped: the database rejects writes")
+            return
         finally:
             _worker_lock.release()
         if _next_pending_task_id(session_factory) is None:
@@ -917,13 +921,18 @@ def _save_task_outcome(
     while True:
         try:
             with session_factory() as session:
+                # First statement: claim the row for this run AND take the write lock, so it
+                # can't be replaced between this check and the commit.
+                _write_run(session, task_id, token, run_token=token)
                 task = session.get(Task, task_id)
-                if task is None or task.run_token != token:
+                if task is None:
                     raise _Cancelled()
                 apply(session, task)
                 session.commit()
                 return True
-        except OperationalError:
+        except OperationalError as exc:
+            if not _is_busy(exc):
+                raise  # a read-only or broken database: waiting would only hold the queue
             if time.monotonic() >= deadline:
                 _log.warning("task %s: could not be saved (database busy)", task_id)
                 return False
@@ -939,14 +948,18 @@ def _claim(session_factory: sessionmaker[Session], task_id: int) -> str | None:
     while True:
         try:
             with session_factory() as session:
-                task = session.get(Task, task_id)
-                if task is None or task.status != JobStatus.PENDING:
-                    return None  # taken, finished or deleted since it was picked
-                task.run_token = token
-                task.status = JobStatus.RUNNING
+                # One statement: only a still-PENDING row is claimed (no check-then-write gap).
+                result = session.execute(
+                    update(Task)
+                    .where(Task.id == task_id, Task.status == JobStatus.PENDING)
+                    .values(run_token=token, status=JobStatus.RUNNING)
+                    .execution_options(synchronize_session=False)
+                )
                 session.commit()
-                return token
-        except OperationalError:
+                return token if getattr(result, "rowcount", 0) else None
+        except OperationalError as exc:
+            if not _is_busy(exc):
+                raise  # waiting won't fix it; the worker stops (see run_worker)
             time.sleep(delay)
             delay = min(delay * 2, 5.0)
 
@@ -1039,7 +1052,7 @@ def _record_failure(
             _reset(task)
             task.attempts = 0
 
-    with contextlib.suppress(_Cancelled):
+    with contextlib.suppress(_Cancelled, OperationalError):  # non-busy: nothing to wait for
         _save_task_outcome(session_factory, task_id, token, apply, deadline_s=float("inf"))
 
 
@@ -1048,7 +1061,7 @@ def _requeue(session_factory: sessionmaker[Session], task_id: int, token: str) -
         _reset(task)
         task.pid = None
 
-    with contextlib.suppress(_Cancelled):
+    with contextlib.suppress(_Cancelled, OperationalError):
         _save_task_outcome(session_factory, task_id, token, apply, deadline_s=float("inf"))
 
 
@@ -1077,17 +1090,14 @@ def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> _Outc
                 record_web_variant(s, row, variant, source_fp)
 
         return _done("already optimized", mark_ready)
-    task_id = task.id
+    task_id, token = task.id, task.run_token  # plain values: they must not be reloaded
     _start(session, task)
 
     def on_progress(pct: int, eta: int | None) -> None:
-        task.progress = pct
-        task.eta_seconds = eta
-        _commit_or_cancel(session)
+        _commit_run(session, task_id, token, progress=pct, eta_seconds=eta)
 
     def on_start(pid: int) -> None:  # record the ffmpeg pid so delete can cancel it
-        task.pid = pid
-        _commit_or_cancel(session)
+        _commit_run(session, task_id, token, pid=pid)
 
     encoder = detect_h264_encoder()
     try:
@@ -1102,10 +1112,7 @@ def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> _Outc
         # (library deleted) — do NOT start a software retry. Otherwise a hardware
         # encoder may have choked on the content, so fall back to libx264.
         session.rollback()
-        if session.get(Task, task_id) is None:
-            raise _Cancelled() from None
-        task.progress = 0
-        session.commit()
+        _commit_run(session, task_id, token, progress=0)  # cancelled -> no software retry
         output, source_fp = transcode_web(
             media_file, RemuxFirstPlanner("libx264"),
             output_dir=output_dir, on_progress=on_progress, on_start=on_start,
@@ -1153,18 +1160,15 @@ def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) ->
     ready = existing is not None and existing.status == VariantStatus.READY
     if ready and existing is not None and Path(existing.path).is_file():
         return _done("already prepared")
-    task_id = task.id
+    task_id, token = task.id, task.run_token  # plain values: they must not be reloaded
     media_file_id = media_file.id
     _start(session, task)
 
     def on_progress(pct: int, eta: int | None) -> None:
-        task.progress = pct
-        task.eta_seconds = eta
-        _commit_or_cancel(session)
+        _commit_run(session, task_id, token, progress=pct, eta_seconds=eta)
 
     def on_start(pid: int) -> None:
-        task.pid = pid
-        _commit_or_cancel(session)
+        _commit_run(session, task_id, token, pid=pid)
 
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -1183,10 +1187,7 @@ def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) ->
         if encoder == "libx264" or target.video_copy:
             raise
         session.rollback()
-        if session.get(Task, task_id) is None:
-            raise _Cancelled() from None
-        task.progress = 0
-        session.commit()
+        _commit_run(session, task_id, token, progress=0)  # cancelled -> no software retry
         soft_args, _ = DeviceVariantPlanner("libx264").plan(probe, profile)
         _ffmpeg_transcode(ffmpeg, source, soft_args, output, media_file.id, duration,
                           on_progress=on_progress, on_start=on_start, verify=verify)
@@ -1198,18 +1199,6 @@ def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) ->
             record_variant(s, row, recipe_id, output, target, source_fp)
 
     return _done(None, record)
-
-
-def _commit_or_cancel(session: Session) -> None:
-    """Commit progress; if the row vanished (library deleted mid-run), abort cleanly.
-    Progress is best effort: losing a write-lock race skips this one update."""
-    try:
-        session.commit()
-    except StaleDataError as exc:
-        session.rollback()
-        raise _Cancelled() from exc
-    except OperationalError:
-        session.rollback()
 
 
 def _delete_original(
@@ -1722,26 +1711,61 @@ def _fill_estimated_outros(session: Session, season_id: int) -> int:
     return filled
 
 
+def _write_run(session: Session, task_id: int, token: str | None, **values: object) -> None:
+    """Update the task row only while it is still this run's — in ONE statement, so the
+    check and the write can't be split: in between, the task could be deleted and its id
+    handed to a new one, whose progress or pid this run would then overwrite. The
+    conditional UPDATE also takes the write lock, so nothing can replace the row until
+    the caller commits. Raises :class:`_Cancelled` if the row is no longer this run."""
+    result = session.execute(
+        update(Task)
+        .where(Task.id == task_id, Task.run_token == token)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    if not getattr(result, "rowcount", 0):
+        raise _Cancelled()
+
+
+def _commit_run(session: Session, task_id: int, token: str | None, **values: object) -> None:
+    """A best-effort status update (progress, pid) for this run, committed at once. A lost
+    write-lock race skips the update; a replaced row cancels the run."""
+    try:
+        _write_run(session, task_id, token, **values)
+        session.commit()
+    except OperationalError as exc:
+        session.rollback()
+        if not _is_busy(exc):
+            raise
+
+
 def _start(session: Session, task: Task) -> None:
-    task.status = JobStatus.RUNNING
-    task.message = None
-    task.progress = 0
-    task.pid = None
+    _write_run(session, task.id, task.run_token, status=JobStatus.RUNNING, message=None,
+               progress=0, pid=None)
     session.commit()
 
 
 def _counter(session: Session, task: Task) -> Callable[[int, int], None]:
     """Progress callback that records 'done/total' + percent on the task."""
+    task_id, token = task.id, task.run_token  # plain values: they must not be reloaded
 
     def on_progress(done: int, total: int) -> None:
-        task.progress = int(done * 100 / total) if total else 100
-        task.message = f"{done}/{total}"
-        try:
-            session.commit()
-        except OperationalError:
-            session.rollback()  # best effort: a lost write-lock race skips one update
+        _commit_run(
+            session, task_id, token,
+            progress=int(done * 100 / total) if total else 100, message=f"{done}/{total}",
+        )
 
     return on_progress
+
+
+def _is_busy(exc: OperationalError) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED — another writer holds the lock, so waiting helps. Any
+    other operational error (a read-only database, a full disk) won't pass by waiting."""
+    code = getattr(exc.orig, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code & 0xFF in (5, 6)  # primary codes; extended ones keep them in the low byte
+    text = str(exc.orig).lower()
+    return "locked" in text or "busy" in text
 
 
 def _mark_done(task: Task, message: str | None = None) -> None:
