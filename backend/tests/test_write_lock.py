@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,7 @@ from movora.db.models import (
 from movora.domain import CapabilityProfile, ParsedFields, SeriesMetadata
 from movora.intro import Markers
 from movora.metadata import MetadataRegistry
+from movora.scanner import MISSING_GRACE
 from movora.watch import current_user, record_watch
 
 FAST_BUSY_MS = 300  # how long our own connections wait for the lock in these tests
@@ -191,6 +193,7 @@ def test_scan_reads_titles_and_cleans_up_without_the_lock(
     factory: sessionmaker[Session],
     probe: LockProbe,
     monkeypatch: pytest.MonkeyPatch,
+    advance_clock: Callable[[timedelta], None],
 ) -> None:
     root = tmp_path / "lib"
     gone = [_touch(root / "Old" / f"Old - {n:02d}.mkv") for n in range(1, 5)]
@@ -211,6 +214,8 @@ def test_scan_reads_titles_and_cleans_up_without_the_lock(
             _touch(data / "assets" / str(media.id) / "sub.vtt")
     for path in gone:
         path.unlink()
+    _run(factory, _task(factory, type=TaskType.SCAN, library_id=library_id), tmp_path)
+    advance_clock(MISSING_GRACE)  # seen missing once; still missing a grace later
     _touch(root / "New" / "New - 01.mkv")
     monkeypatch.setattr(
         scanner_module, "unlink_paths", probe.wrap("unlink", artifacts_module.unlink_paths)

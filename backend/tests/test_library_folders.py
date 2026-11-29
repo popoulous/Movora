@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -38,7 +39,7 @@ from movora.db.models import (
     WatchState,
 )
 from movora.metadata import MetadataRegistry
-from movora.scanner import scan_library
+from movora.scanner import MISSING_GRACE, scan_library
 from movora.storage import (
     RequiredMount,
     parse_mountinfo,
@@ -74,6 +75,18 @@ def _library(session: Session, *roots: Path, kind: LibraryKind = LibraryKind.ANI
 
 def _scan(session: Session, library: Library, data_dir: Path | None = None) -> list[int]:
     return scan_library(session, library, title_prober=lambda _p: None, data_dir=data_dir)
+
+
+Clock = Callable[[timedelta], None]
+
+
+def _scan_past_grace(
+    session: Session, library: Library, clock: Clock, data_dir: Path | None = None
+) -> None:
+    """A file gone for good: seen missing by one scan, still missing a grace later."""
+    _scan(session, library, data_dir)
+    clock(MISSING_GRACE)
+    _scan(session, library, data_dir)
 
 
 def _media(session: Session, path: Path) -> MediaFile | None:
@@ -154,7 +167,7 @@ def test_an_unmarked_folder_skips_a_season_an_explicit_folder_holds(tmp_path: Pa
         assert _slot(session, unmarked) == ("Show", 2, 1)
 
 
-def test_an_unreachable_folder_keeps_its_entries(tmp_path: Path) -> None:
+def test_an_unreachable_folder_keeps_its_entries(tmp_path: Path, advance_clock: Clock) -> None:
     disk_a, disk_b = tmp_path / "a", tmp_path / "b"
     deleted = _touch(disk_a / "Kept" / "Kept - 01.mkv")
     _touch(disk_a / "Kept" / "Kept - 02.mkv")
@@ -166,7 +179,7 @@ def test_an_unreachable_folder_keeps_its_entries(tmp_path: Path) -> None:
 
         disk_b.rename(tmp_path / "b-unplugged")  # the second disk drops out
         deleted.unlink()  # ...while a file is really deleted from the first
-        _scan(session, library)
+        _scan_past_grace(session, library, advance_clock)
 
         assert _media(session, deleted) is None
         assert _media(session, offline) is not None
@@ -231,7 +244,7 @@ def test_a_season_shift_on_one_disk_keeps_every_episodes_progress(tmp_path: Path
 
 
 def test_deleting_an_earlier_season_keeps_each_later_seasons_own_progress(
-    tmp_path: Path,
+    tmp_path: Path, advance_clock: Clock
 ) -> None:
     """The deleted season's emptied episode must not hold its slot against the season
     moving up into it — that fell back to file moves and handed over its progress."""
@@ -248,7 +261,7 @@ def test_deleting_an_earlier_season_keeps_each_later_seasons_own_progress(
 
         first.unlink()
         first.parent.rmdir()
-        _scan(session, library)
+        _scan_past_grace(session, library, advance_clock)
 
         assert _slot(session, second) == ("Show", 1, 1)
         assert _slot(session, third) == ("Show", 2, 1)
@@ -340,7 +353,9 @@ def test_an_interrupted_scan_leaves_everything_where_it_was(tmp_path: Path) -> N
 
 def test_only_an_unambiguous_rename_inherits(tmp_path: Path) -> None:
     """Same parsed numbers are not enough: the show has to match too, and exactly one
-    file may have gone and one arrived for it."""
+    file may have gone and one arrived for it. (A file that arrives on the episode a
+    missing file still holds joins that episode and sees its progress — the progress
+    belongs to the episode — but only a real rename carries the record itself.)"""
     root = tmp_path / "lib"
     flat = _touch(root / "Show - 01.mkv")  # flat: the show title comes from the file name
     boxed = _touch(root / "Box" / "Box - 01.mkv")
@@ -349,6 +364,7 @@ def test_only_an_unambiguous_rename_inherits(tmp_path: Path) -> None:
         _scan(session, library)
         _watch(session, flat, 456.0)
         _watch(session, boxed, 33.0)
+        boxed_id = cast(MediaFile, _media(session, boxed)).id
 
         flat_new = flat.with_name("Show - 01 v2.mkv")
         flat.rename(flat_new)
@@ -360,8 +376,9 @@ def test_only_an_unambiguous_rename_inherits(tmp_path: Path) -> None:
 
         assert _progress(session, flat_new) == 456.0
         assert _progress(session, other_show) is None
-        assert _progress(session, boxed.with_name("Box - 01 alt.mkv")) is None
-        assert _progress(session, boxed.with_name("Box - 01 v2.mkv")) is None
+        for arrival in ("Box - 01 alt.mkv", "Box - 01 v2.mkv"):
+            media = _media(session, boxed.with_name(arrival))
+            assert media is not None and media.id != boxed_id  # no record inherited
 
 
 def test_a_half_finished_trash_is_set_right_by_the_next_scan(tmp_path: Path) -> None:
@@ -508,7 +525,9 @@ def test_a_walk_error_skips_the_prune_for_that_folder(
         assert _media(session, gone) is not None
 
 
-def test_a_shared_thumbnail_survives_removing_a_duplicate(tmp_path: Path) -> None:
+def test_a_shared_thumbnail_survives_removing_a_duplicate(
+    tmp_path: Path, advance_clock: Clock
+) -> None:
     root = tmp_path / "lib"
     keep = _touch(root / "Show" / "Show - 01 [A].mkv")
     duplicate = _touch(root / "Show" / "Show - 01 [B].mkv")
@@ -523,7 +542,8 @@ def test_a_shared_thumbnail_survives_removing_a_duplicate(tmp_path: Path) -> Non
         session.commit()
 
         duplicate.unlink()
-        _scan(session, library, data_dir)
+        _scan_past_grace(session, library, advance_clock, data_dir)
+        assert _media(session, duplicate) is None
         assert thumb.exists()
         assert kept.episode.thumbnail_path == str(thumb)
 
@@ -531,7 +551,7 @@ def test_a_shared_thumbnail_survives_removing_a_duplicate(tmp_path: Path) -> Non
         _touch(duplicate)
         _scan(session, library, data_dir)
         keep.unlink()
-        _scan(session, library, data_dir)
+        _scan_past_grace(session, library, advance_clock, data_dir)
         remaining = _media(session, duplicate)
         assert remaining is not None
         assert remaining.episode.thumbnail_path is None
@@ -595,7 +615,7 @@ def test_required_mounts_parse_and_reject_garbage() -> None:
 
 
 def test_an_unmounted_share_over_a_local_folder_prunes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advance_clock: Clock
 ) -> None:
     """Already indexed; after an update the NAS is not mounted, but an (empty) local folder
     of the same name sits underneath. That must read as an outage, not an emptied library."""
@@ -620,7 +640,7 @@ def test_an_unmounted_share_over_a_local_folder_prunes_nothing(
         assert not root_available(root)
 
         fstype["now"] = "cifs"  # the share is really there, and really emptied
-        _scan(session, library)
+        _scan_past_grace(session, library, advance_clock)
         assert _media(session, episode) is None
 
 

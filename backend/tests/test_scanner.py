@@ -1,4 +1,6 @@
 import shutil
+from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 
 from sqlalchemy import select
@@ -16,7 +18,7 @@ from movora.db.models import (
     VariantStatus,
     WatchState,
 )
-from movora.scanner import scan_library
+from movora.scanner import MISSING_GRACE, scan_library
 from movora.watch import current_user, record_watch
 
 
@@ -139,7 +141,9 @@ def test_rescan_moves_a_misfiled_special_to_season_zero(tmp_path: Path) -> None:
         assert kept.episode.thumbnail_path is None
 
 
-def test_rescan_removes_generated_artifacts(tmp_path: Path) -> None:
+def test_rescan_removes_generated_artifacts(
+    tmp_path: Path, advance_clock: Callable[[timedelta], None]
+) -> None:
     """A pruned media file takes its generated files with it (no leftover garbage)."""
     root = tmp_path / "lib"
     root.mkdir()
@@ -183,6 +187,9 @@ def test_rescan_removes_generated_artifacts(tmp_path: Path) -> None:
 
         gone.unlink()  # the source disappears; one file remains so prune isn't blocked
         scan_library(session, library, title_prober=lambda _p: None, data_dir=data_dir)
+        assert norm.exists() and adir.exists()  # only marked missing so far
+        advance_clock(MISSING_GRACE)
+        scan_library(session, library, title_prober=lambda _p: None, data_dir=data_dir)
 
         assert session.scalar(select(MediaFile).where(MediaFile.path == str(gone))) is None
         assert not norm.exists() and not var.exists() and not thumb.exists()
@@ -224,7 +231,9 @@ def test_scan_populates_hierarchy_and_is_idempotent(tmp_path: Path) -> None:
         assert scan_library(session, library, title_prober=lambda path: None) == []
 
 
-def test_rescan_prunes_deleted_files_down_to_an_empty_library(tmp_path: Path) -> None:
+def test_rescan_prunes_deleted_files_down_to_an_empty_library(
+    tmp_path: Path, advance_clock: Callable[[timedelta], None]
+) -> None:
     root = _library_with_files(tmp_path)
     engine = create_db_engine(":memory:")
     init_db(engine)
@@ -241,6 +250,8 @@ def test_rescan_prunes_deleted_files_down_to_an_empty_library(tmp_path: Path) ->
         # Deleting a file -> a rescan prunes it and the now-empty episode.
         files[0].unlink()
         scan_library(session, library, title_prober=lambda path: None)
+        advance_clock(MISSING_GRACE)
+        scan_library(session, library, title_prober=lambda path: None)
         remaining = list(session.scalars(select(MediaFile)))
         assert [m.path for m in remaining] == [str(files[1])]
         assert len(list(session.scalars(select(Episode)))) == 1
@@ -248,6 +259,8 @@ def test_rescan_prunes_deleted_files_down_to_an_empty_library(tmp_path: Path) ->
         # And the last one goes too: an emptied library is an empty library, not a
         # symptom. Keeping the entry would leave a card behind that plays nothing.
         files[1].unlink()
+        scan_library(session, library, title_prober=lambda path: None)
+        advance_clock(MISSING_GRACE)
         scan_library(session, library, title_prober=lambda path: None)
         assert list(session.scalars(select(MediaFile))) == []
 

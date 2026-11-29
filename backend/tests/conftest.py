@@ -10,7 +10,8 @@ rate limit and its retries.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from sqlalchemy import select
 
 from movora import devmode as devmode_module
 from movora import normalize as normalize_module
+from movora import scanner as scanner_module
 from movora.api import app as app_module
 from movora.api.deps import get_current_user
 from movora.artifacts import reset_guard
@@ -50,6 +52,18 @@ def _test_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     # The developer .env may carry a real webOS token; keep the keepalive timer off so
     # creating an app in a test never calls out to LG.
     monkeypatch.setattr(devmode_module, "_run_in_thread", False)
+
+
+@pytest.fixture
+def advance_clock(monkeypatch: pytest.MonkeyPatch) -> Callable[[timedelta], None]:
+    """The scanner's clock, frozen; call it to move time on (e.g. past MISSING_GRACE)."""
+    now = [datetime.now(timezone.utc)]
+    monkeypatch.setattr(scanner_module, "_now", lambda: now[0])
+
+    def advance(by: timedelta) -> None:
+        now[0] += by
+
+    return advance
 
 
 @pytest.fixture(autouse=True)

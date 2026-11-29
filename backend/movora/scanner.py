@@ -7,6 +7,13 @@ A library may span several folders (e.g. the same kind of content on two disks).
 folder is judged on its own: one that can't be reached — or whose walk hit an I/O error —
 is left exactly as indexed (nothing pruned, and the shows that have files on it are not
 re-numbered either), while the reachable ones are scanned as usual.
+
+A file missing from a reachable folder is not dropped on sight. It is marked
+(``missing_since`` + the mount it was seen missing on) and dropped only once it has stayed
+missing for ``MISSING_GRACE`` on that same mount — at least two scans apart. Until then it
+holds its place (a "ghost"): its season still counts and its episode keeps its slot, so
+nothing is renumbered or merged onto it. Seeing it again, the folder becoming unreachable,
+or a remount all reset the clock.
 """
 
 from __future__ import annotations
@@ -15,6 +22,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import select
@@ -56,6 +64,26 @@ EXTRA_DIRS = {
 TitleProber = Callable[[Path], str | None]
 ProgressFn = Callable[[int, int], None]  # (done, total)
 Slot = tuple[str, int, int]  # (series title, season number, episode number)
+
+# How long a file must stay missing — on the same mount, the folder reachable throughout —
+# before its record and everything generated from it are dropped.
+MISSING_GRACE = timedelta(minutes=15)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(moment: datetime | None) -> datetime | None:
+    """SQLite hands datetimes back naive; they are stored in UTC."""
+    if moment is None or moment.tzinfo is not None:
+        return moment
+    return moment.replace(tzinfo=timezone.utc)
+
+
+def _mount_key(token: tuple[int, str] | None) -> str:
+    """A mount instance as stored in ``missing_mount`` ("" where no mount is required)."""
+    return "" if token is None else f"{token[0]}:{token[1]}"
 
 
 @dataclass
@@ -122,7 +150,12 @@ class ScanPlan:
     """
 
     library_id: int
+    now: datetime = field(default_factory=lambda: _now())
     doomed: list[int] = field(default_factory=list)  # media files to drop
+    # Missing past the grace: the mark each was dropped on, re-checked under the lock.
+    doomed_since: dict[int, datetime] = field(default_factory=dict)
+    marks: dict[int, str] = field(default_factory=dict)  # newly missing: id -> mount key
+    unmarks: list[int] = field(default_factory=list)  # back on disk, or its folder is down
     vacated: list[int] = field(default_factory=list)  # episodes left with no file
     renames: dict[int, str] = field(default_factory=dict)  # media file id -> its new path
     restored: list[int] = field(default_factory=list)  # originals found back on disk
@@ -212,7 +245,8 @@ def plan_scan(
         for media_file in indexed
         if root_for(Path(media_file.path), failed) is not None
     }
-    doomed = _find_missing(indexed, roots, prunable, on_disk)
+    absence = _find_missing(indexed, roots, prunable, failed, on_disk)
+    plan.unmarks = [media_file.id for media_file in absence.cleared]
     plan.restored = [
         media_file.id
         for media_file in indexed
@@ -240,14 +274,41 @@ def plan_scan(
     # file. It has to be paired before any slot is handed out, or a new file landing on
     # the old slot would inherit someone else's progress.
     existing_for = {path: media_file for path, media_file in by_path.items()}
+    renamed: set[int] = set()
     for media_file, candidate in _pair_renames(
-        doomed, candidates, by_path, prunable, parser, library.kind
+        [*absence.left, *absence.absent], candidates, by_path, prunable, parser, library.kind
     ):
-        doomed.remove(media_file)
+        renamed.add(media_file.id)
         plan.renames[media_file.id] = str(candidate.path)
         existing_for[str(candidate.path)] = media_file
 
-    targets = _plan_targets(candidates, _load_mappings(session, library.id), series_by_title)
+    doomed = [media_file for media_file in absence.left if media_file.id not in renamed]
+    ghosts: list[_Candidate] = []
+    mount_of = {walk.root: _mount_key(walk.mount_token) for walk in walks if walk.healthy}
+    for media_file in absence.absent:
+        if media_file.id in renamed:
+            continue
+        path = Path(media_file.path)
+        root = root_for(path, prunable)
+        assert root is not None  # absent = missing from a healthy folder
+        mount = mount_of[root]
+        since = _as_utc(media_file.missing_since)
+        if since is not None and media_file.missing_mount == mount:
+            if plan.now - since >= MISSING_GRACE:
+                doomed.append(media_file)
+                plan.doomed_since[media_file.id] = since
+                continue
+        else:  # newly missing, or the share was remounted since: the clock starts now
+            plan.marks[media_file.id] = mount
+        fields = parser.parse(path.name)
+        title = _series_title(path, root, parser, fields, library.kind)
+        known = series_by_title.get(title)
+        if known is None or known.id not in frozen:
+            ghosts.append(_Candidate(path, root, fields, title))
+
+    targets = _plan_targets(
+        candidates, _load_mappings(session, library.id), series_by_title, ghosts
+    )
     doomed_ids = {media_file.id for media_file in doomed}
     relocated = _plan_relocations(session, library.id, targets, existing_for, doomed_ids, plan)
 
@@ -307,6 +368,9 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
         # delete-original option lives on only as Movora's copy, and is never pruned.
         if media_file is None or media_file.original_deleted:
             continue
+        since = plan.doomed_since.get(media_file_id)
+        if since is not None and _as_utc(media_file.missing_since) != since:
+            continue  # another scan reset its clock (it came back, or its folder went down)
         release_episode_thumbnail(media_file)
         session.delete(media_file)
         plan.removed.append(media_file_id)
@@ -326,6 +390,16 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
         media_file = session.get(MediaFile, media_file_id)
         if media_file is not None:
             media_file.path = path
+            media_file.missing_since = media_file.missing_mount = None
+    for media_file_id, mount in plan.marks.items():
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is not None:
+            media_file.missing_since = plan.now
+            media_file.missing_mount = mount
+    for media_file_id in plan.unmarks:
+        media_file = session.get(MediaFile, media_file_id)
+        if media_file is not None:
+            media_file.missing_since = media_file.missing_mount = None
     for media_file_id in plan.restored:
         # The original is on disk after all (its trash step failed half-way): playback
         # must take subtitles and fonts from it again, not from the preserved copies.
@@ -444,9 +518,13 @@ def _plan_targets(
     candidates: list[_Candidate],
     mappings: dict[tuple[int, int], EpisodeMapping],
     series_by_title: dict[str, Series],
+    ghosts: list[_Candidate] | None = None,
 ) -> list[_Target]:
-    """Pass 1: where every file belongs, worked out before anything is changed."""
-    season_index = _season_map(candidates)
+    """Pass 1: where every file belongs, worked out before anything is changed. Files seen
+    missing but still within the grace (``ghosts``) count for the season numbering — a
+    season folder briefly out of sight doesn't shift the next one onto its number — but
+    get no target of their own: they don't move."""
+    season_index = _season_map([*candidates, *(ghosts or [])])
     special_next: dict[str, int] = {}  # per-show running number for Season 0 episodes
     targets: list[_Target] = []
     for candidate in candidates:
@@ -595,35 +673,47 @@ def _plan_relocations(
     return set(relocation)
 
 
+@dataclass
+class _Absence:
+    left: list[MediaFile]  # its folder left the library: dropped right away
+    absent: list[MediaFile]  # missing from a healthy folder: watched, then dropped
+    cleared: list[MediaFile]  # marked missing, but back on disk or its folder is down
+
+
 def _find_missing(
-    indexed: list[MediaFile], roots: list[Path], prunable: list[Path], on_disk: set[str]
-) -> list[MediaFile]:
-    """Records whose file has vanished (deleted/renamed), to drop so stale entries don't
-    linger; ``prune_empty`` then clears the emptied episodes/seasons/series.
+    indexed: list[MediaFile],
+    roots: list[Path],
+    prunable: list[Path],
+    failed: list[Path],
+    on_disk: set[str],
+) -> _Absence:
+    """Records whose file has vanished (deleted/renamed), so stale entries don't linger;
+    ``prune_empty`` then clears the emptied episodes/seasons/series.
 
     Safety, per folder: if a folder's storage doesn't answer (or its expected mount is
     gone), the drive is offline rather than every file on it deleted — never wipe its
-    entries and their watch history then. Finding nothing on a folder that does answer is
-    a different thing: it really was emptied, and its entries have to go, or the last
-    deleted file would linger as a card that plays nothing. A file under none of the
-    library's folders belonged to a folder taken out of the library, so it goes too.
+    entries and their watch history then, and reset any missing-clock running on it.
+    A file gone from a folder that does answer really was removed, and its entry has to
+    go, or it would linger as a card that plays nothing — but it is watched first (see
+    ``MISSING_GRACE``). A file under none of the library's folders belonged to a folder
+    taken out of the library, so it goes at once.
     Never dropped: a record whose original was sent to the trash by the old (removed)
     delete-original option — the stored flag alone decides, no file is looked at, so a
     copy that is briefly out of sight can't let it go.
     """
-    missing: list[MediaFile] = []
+    absence = _Absence(left=[], absent=[], cleared=[])
     for media_file in indexed:
+        if media_file.original_deleted:
+            continue
         path = Path(media_file.path)
         root = root_for(path, roots)
         if root is None:
-            gone = True
-        elif root in prunable:
-            gone = media_file.path not in on_disk and not path.is_file()
-        else:
-            continue
-        if gone and not media_file.original_deleted:
-            missing.append(media_file)
-    return missing
+            absence.left.append(media_file)
+        elif root in prunable and media_file.path not in on_disk and not path.is_file():
+            absence.absent.append(media_file)
+        elif media_file.missing_since is not None and (root in prunable or root in failed):
+            absence.cleared.append(media_file)
+    return absence
 
 
 def _slot_of(episode: Episode) -> Slot:

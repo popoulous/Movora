@@ -194,8 +194,12 @@ class Episode(Base):
     detect_attempts: Mapped[int] = mapped_column(default=0)
 
     season: Mapped[Season] = relationship(back_populates="episodes")
+    # A file on disk comes before one the scanner is watching as missing (see
+    # ``MediaFile.missing_since``), so ``media_files[0]`` is always a playable one if any.
     media_files: Mapped[list[MediaFile]] = relationship(
-        back_populates="episode", cascade="all, delete-orphan"
+        back_populates="episode",
+        cascade="all, delete-orphan",
+        order_by=lambda: (MediaFile.missing_since.is_not(None), MediaFile.id),
     )
     # Pruning an episode (e.g. a leftover after a show is re-identified) must take its watch
     # progress with it, or the delete fails the watch_state -> episode foreign key.
@@ -215,6 +219,11 @@ class MediaFile(Base):
     is_normalized: Mapped[bool] = mapped_column(default=False)
     normalized_path: Mapped[str | None] = mapped_column(default=None)  # web Direct Play mp4
     original_deleted: Mapped[bool] = mapped_column(default=False)  # original sent to trash
+    # Seen missing from a reachable folder: since when, and on which mount instance
+    # (``scanner._mount_key``). The record is dropped only after ``scanner.MISSING_GRACE``
+    # on the same mount; until then it holds its place, and seeing it again clears it.
+    missing_since: Mapped[datetime | None] = mapped_column(default=None)
+    missing_mount: Mapped[str | None] = mapped_column(default=None)
 
     episode: Mapped[Episode] = relationship(back_populates="media_files")
     subtitles: Mapped[list[SubtitleTrack]] = relationship(
