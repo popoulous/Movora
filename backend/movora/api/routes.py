@@ -196,6 +196,19 @@ def _reject_conflict(session: Session, path: Path) -> None:
             raise HTTPException(status_code=409, detail=f"overlaps the library folder {raw}")
 
 
+def _request_rescan(session: Session, library_id: int) -> None:
+    """Raise the library's rescan request with an explicit UPDATE. An ORM assignment
+    would send nothing when the session already holds True — while the worker may have
+    cleared it meanwhile — and the request would be lost. The statement also takes the
+    write lock, so what the caller reads next can't change under it."""
+    session.execute(
+        update(Library)
+        .where(Library.id == library_id)
+        .values(rescan_requested=True)
+        .execution_options(synchronize_session=False)
+    )
+
+
 def _commit_folder_change(session: Session) -> None:
     try:
         session.commit()
@@ -247,8 +260,8 @@ def add_library_folder(
     with _library_paths_lock:
         _reject_conflict(session, path)
         session.add(LibraryFolder(library_id=library.id, path=str(path)))
-        # Saved with the folder, so a scan already running with the old list runs again.
-        library.rescan_requested = True
+        # Saved with the folder, so a scan already running with the old list plans again.
+        _request_rescan(session, library.id)
         _commit_folder_change(session)
     enqueue_scan(session, library.id)
     _run_worker(request, background)
@@ -270,10 +283,15 @@ def remove_library_folder(
     whatever state its disk is in (the originals are untouched). Episodes whose original
     was deliberately deleted live on only as Movora's own copy; dropping those needs
     ``confirm_local_copies``, otherwise the answer is 409 with how many there are."""
+    # Write first: it takes the lock, so nothing below can change while this request
+    # decides. Without it, the worker could trash an original right after the check for
+    # local-only copies, and its normalized mp4 — then the only copy — would go here
+    # without the confirmation that check exists for.
+    _request_rescan(session, library_id)
     folder = session.get(LibraryFolder, folder_id)
     if folder is None or folder.library_id != library_id:
+        session.rollback()
         raise HTTPException(status_code=404, detail="folder not found")
-    library = folder.library
     root = Path(folder.path)
     affected = [
         media_file
@@ -288,6 +306,7 @@ def remove_library_folder(
     ]
     local_only = sum(1 for media_file in affected if has_local_copy(media_file))
     if local_only and not confirm_local_copies:
+        session.rollback()
         raise HTTPException(status_code=409, detail={"code": "local_copies", "count": local_only})
     data_dir = request.app.state.settings.data_dir
     media_file_ids = {media_file.id for media_file in affected}
@@ -303,7 +322,6 @@ def remove_library_folder(
     for media_file in affected:
         session.delete(media_file)
     session.delete(folder)
-    library.rescan_requested = True
     session.flush()
     prune_empty(session, library_id)
     session.commit()
@@ -377,7 +395,7 @@ def scan(
         raise HTTPException(status_code=404, detail="library not found")
     # Saved first: if this library's scan is already running, its plan predates this press
     # and it plans again instead of finishing on what it saw before (see normalize).
-    library.rescan_requested = True
+    _request_rescan(session, library.id)
     session.commit()
     enqueue_scan(session, library_id)
     _run_worker(request, background)

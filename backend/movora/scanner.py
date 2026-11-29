@@ -90,6 +90,11 @@ class _Target:
         return (self.candidate.title, self.season, self.number)
 
 
+class PlanStale(Exception):
+    """What the plan was built on changed while it was being made (a share remounted, a
+    file the plan would drop came back): it must be made again."""
+
+
 @dataclass(frozen=True)
 class Placement:
     """Where a file or an episode goes: its series title, season and episode number."""
@@ -147,11 +152,22 @@ def scan_library(
     transaction), then delete the generated files of what was dropped — after the commit,
     so the database never waits on file deletion either.
     """
-    plan = plan_scan(session, library, title_prober, on_progress, data_dir)
+    plan: ScanPlan | None = None
+    for _ in range(_REPLANS_MAX):
+        try:
+            plan = plan_scan(session, library, title_prober, on_progress, data_dir)
+            break
+        except PlanStale:
+            continue
+    if plan is None:  # still changing after every try: index nothing rather than guess
+        return []
     new_ids = apply_scan(session, plan)
     session.commit()
     remove_scan_artifacts(plan)
     return new_ids
+
+
+_REPLANS_MAX = 5  # a library this restless during one scan is applied as last seen
 
 
 def plan_scan(
@@ -240,6 +256,16 @@ def plan_scan(
             continue
         plan.new_files.append((str(path), _placement(target, prober(path))))
 
+    # Reading titles can take minutes on a NAS. Before handing the plan over, confirm it
+    # still holds: the same mounts, and every file it would drop still gone — a share
+    # remounted, or a file back on disk, must not lose an entry and its history.
+    if any(walk.healthy and not _listing_still_valid(walk) for walk in walks):
+        raise PlanStale()
+    if any(
+        root_for(Path(media_file.path), prunable) is not None and Path(media_file.path).is_file()
+        for media_file in doomed
+    ):
+        raise PlanStale()
     plan.doomed = sorted(doomed_ids)
     if data_dir is not None:
         for media_file in doomed:
@@ -256,7 +282,9 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
         return []
     for media_file_id in plan.doomed:
         media_file = session.get(MediaFile, media_file_id)
-        if media_file is not None:
+        # Checked again under the lock: the original may have been trashed (normalize's
+        # delete_original) since the plan was made, leaving Movora's copy the only one.
+        if media_file is not None and not has_local_copy(media_file):
             release_episode_thumbnail(media_file)
             session.delete(media_file)
     session.flush()
@@ -265,9 +293,11 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
         episode = session.get(Episode, episode_id)
         if episode is not None:
             # Reload the collection first: the files just deleted are still listed in it,
-            # and the delete-orphan cascade would try to delete them a second time.
+            # and the delete-orphan cascade would try to delete them a second time. A file
+            # kept above (a local-only copy) keeps its episode.
             session.expire(episode, ["media_files"])
-            session.delete(episode)
+            if not episode.media_files:
+                session.delete(episode)
     session.flush()
     for media_file_id, path in plan.renames.items():
         media_file = session.get(MediaFile, media_file_id)

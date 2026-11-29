@@ -69,7 +69,7 @@ from movora.intro import (
 from movora.metadata import MetadataRegistry, TmdbProvider
 from movora.normalization import WEB_TARGET, RemuxFirstPlanner, needs_normalization
 from movora.recipes import DEFAULT_RECIPE, recipe_id_for
-from movora.scanner import apply_scan, plan_scan, remove_scan_artifacts
+from movora.scanner import PlanStale, apply_scan, plan_scan, remove_scan_artifacts
 from movora.streaming import DirectPlayStrategy
 from movora.subtitles import (
     discover_tracks_cached,
@@ -1290,9 +1290,12 @@ def _run_scan_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     _consume_rescan_request(session, library_id)
     _start(session, task)
     # output_dir is .../normalized; its parent is the data dir holding variants/assets/thumbs.
-    plan = plan_scan(
-        session, library, on_progress=_counter(session, task), data_dir=output_dir.parent
-    )
+    try:
+        plan = plan_scan(
+            session, library, on_progress=_counter(session, task), data_dir=output_dir.parent
+        )
+    except PlanStale:
+        raise _Replan() from None
     added: list[int] = []
 
     def apply(s: Session, t: Task) -> None:
@@ -1369,9 +1372,13 @@ def _run_metadata_task(session: Session, task: Task, registry: MetadataRegistry)
         extra_languages = tuple(
             code for code in (c.strip().lower() for c in raw.split(",")) if code and code != base
         )
+    task_id, token = task.id, task.run_token  # plain values: they must not be reloaded
     updated, failed = enrich_library(
         session, library, provider,
         on_progress=_counter(session, task), extra_languages=extra_languages,
+        # Each series' save starts by checking (and locking) this run's row: a cancelled
+        # run must not keep writing results after its task is gone.
+        before_save=lambda: _write_run(session, task_id, token, run_token=token),
     )
     return _done(f"{updated} updated" + (f", {failed} failed" if failed else ""))
 
@@ -1398,6 +1405,7 @@ def _run_thumbnail_task(session: Session, task: Task, output_dir: Path) -> _Outc
         and not (episode.thumbnail_path and Path(episode.thumbnail_path).is_file())
     ]
     progress = _counter(session, task)
+    task_id, token = task.id, task.run_token  # plain values: they must not be reloaded
     made = 0
     for index, episode in enumerate(pending, start=1):
         progress(index, len(pending))
@@ -1406,6 +1414,7 @@ def _run_thumbnail_task(session: Session, task: Task, output_dir: Path) -> _Outc
         # The progress commit above leaves nothing pending, so the extraction (ffmpeg on
         # the NAS) runs with no write transaction; the path is saved in its own short one.
         if extract_thumbnail(Path(media_file.path), out):
+            _write_run(session, task_id, token, run_token=token)  # still this run's? (locks)
             episode.thumbnail_path = str(out)
             made += 1
             session.commit()

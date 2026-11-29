@@ -1124,3 +1124,175 @@ def test_requeueing_orphans_waits_out_a_lock_instead_of_stopping_the_worker(
     other.release_after(1.0)
     normalize_module.run_worker(factory, tmp_path / "data" / "normalized", None)  # type: ignore[arg-type]
     assert _status(factory, task_id) == JobStatus.DONE
+
+
+# --- review round 2 ---------------------------------------------------------------------
+
+
+def test_removing_a_folder_decides_on_local_copies_under_the_lock(
+    tmp_path: Path, factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker trashing an original right after the request checked for local-only
+    copies would leave the request deleting the mp4 -- the only copy -- unconfirmed."""
+
+    disk_a, disk_b = tmp_path / "a", tmp_path / "b"
+    _touch(disk_a / "Alpha" / "Alpha - 01.mkv")
+    original = _touch(disk_b / "Beta" / "Beta - 01.mkv")
+    client = _client(tmp_path)
+    library = client.post(
+        "/api/libraries", json={"path": str(disk_a), "name": "A", "kind": "anime"}
+    ).json()
+    url = f"/api/libraries/{library['id']}/folders"
+    folder_id = client.post(url, json={"path": str(disk_b)}).json()["extra_folders"][0]["id"]
+    with factory() as session:
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(original.resolve())))
+        assert media is not None
+        media_id = media.id
+        media.normalized_path = str(_touch(tmp_path / "data" / "normalized" / f"{media_id}.mp4"))
+        session.commit()
+
+    trashed: list[str] = []
+    monkeypatch.setattr(normalize_module, "preserve_embedded_assets", lambda *_a: None)
+    monkeypatch.setattr(normalize_module, "send2trash", trashed.append)
+    from movora.artifacts import has_local_copy as real_check
+
+    raced: list[bool] = []
+
+    def check_while_the_worker_trashes(media_file: MediaFile) -> bool:
+        if not raced:
+            raced.append(True)  # the worker's delete_original, right now
+            normalize_module._delete_original(factory, media_id, tmp_path / "assets")
+        return real_check(media_file)
+
+    monkeypatch.setattr("movora.api.routes.has_local_copy", check_while_the_worker_trashes)
+    assert client.delete(f"{url}/{folder_id}").status_code == 200
+
+    assert raced and trashed == []  # the trash had to wait, then found nothing to trash
+    assert original.exists()
+
+
+def test_a_file_back_during_title_reads_keeps_its_entry(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> None:
+    """A file missing at the walk but back before the save (a share remounting while the
+    titles are read) must not lose its entry and its watch history."""
+    from movora.db.models import WatchState
+    from movora.scanner import scan_library
+
+    root = tmp_path / "lib"
+    returning = _touch(root / "Show" / "Show - 01.mkv")
+    _touch(root / "Show" / "Show - 02.mkv")
+    library_id = _library(factory, root)
+    with factory() as session:
+        library = session.get(Library, library_id)
+        assert library is not None
+        scan_library(session, library, title_prober=lambda _p: None)
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(returning)))
+        assert media is not None
+        record_watch(session, current_user(session), media.episode_id, position_seconds=456.0)
+        session.commit()
+
+        aside = returning.rename(tmp_path / "aside.mkv")
+        _touch(root / "Show" / "Show - 03.mkv")  # a new file: the scan reads its title
+        put_back: list[bool] = []
+
+        def title(_path: Path) -> str | None:
+            if not put_back:
+                put_back.append(True)
+                aside.rename(returning)  # back while the titles are being read
+            return None
+
+        scan_library(session, library, title_prober=title)
+
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(returning)))
+        assert media is not None
+        state = session.scalar(select(WatchState).where(WatchState.episode_id == media.episode_id))
+        assert state is not None and state.position_seconds == 456.0
+
+
+def test_adding_a_folder_always_raises_the_rescan_request(
+    tmp_path: Path, factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request had read the flag as set; the worker cleared it meanwhile. An ORM
+    assignment of the same value would then send nothing: folder saved, request lost."""
+    from movora.api import routes as routes_module
+
+    disk_a, disk_b = tmp_path / "a", tmp_path / "b"
+    _touch(disk_a / "Alpha" / "Alpha - 01.mkv")
+    _touch(disk_b / "Beta" / "Beta - 01.mkv")
+    client = _client(tmp_path)
+    library = client.post(
+        "/api/libraries", json={"path": str(disk_a), "name": "A", "kind": "anime"}
+    ).json()
+    with factory() as session:
+        row = session.get(Library, library["id"])
+        assert row is not None
+        row.rescan_requested = True  # a request still pending when this one loads it
+        session.commit()
+    monkeypatch.setattr(routes_module, "_run_worker", lambda *_a: None)  # no scan in between
+    real_check = routes_module._reject_conflict
+
+    def check_while_the_worker_consumes(session: Session, path: Path) -> None:
+        other = sqlite3.connect(tmp_path / "lock.db")
+        other.execute("UPDATE library SET rescan_requested = 0 WHERE id = ?", (library["id"],))
+        other.commit()
+        other.close()
+        real_check(session, path)
+
+    monkeypatch.setattr(routes_module, "_reject_conflict", check_while_the_worker_consumes)
+    folders = f"/api/libraries/{library['id']}/folders"
+    assert client.post(folders, json={"path": str(disk_b)}).status_code == 201
+
+    with factory() as session:
+        row = session.get(Library, library["id"])
+        assert row is not None and row.rescan_requested is True
+
+
+def _cancel(factory: sessionmaker[Session], task_id: int) -> None:
+    with factory() as session:
+        task = session.get(Task, task_id)
+        if task is not None:
+            session.delete(task)
+            session.commit()
+
+
+def test_a_cancelled_metadata_run_saves_nothing(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> None:
+    _one_episode(factory, tmp_path)
+    with factory() as session:
+        library_id = session.scalars(select(Library.id)).one()
+    task_id = _task(factory, type=TaskType.METADATA, library_id=library_id)
+
+    class CancelledMidFetch(_Provider):
+        def fetch(self, parsed: ParsedFields) -> SeriesMetadata | None:
+            _cancel(factory, task_id)  # cancelled from the Tasks view while fetching
+            return SeriesMetadata(title="Show", external_id="9", provider="test")
+
+    registry = MetadataRegistry(
+        anime=CancelledMidFetch(), movie=CancelledMidFetch(), series=CancelledMidFetch()
+    )
+    normalize_module._process_task(factory, task_id, tmp_path / "data" / "normalized", registry)
+
+    with factory() as session:
+        assert session.scalars(select(Series)).one().external_id is None
+
+
+def test_a_cancelled_thumbnail_run_saves_nothing(
+    tmp_path: Path, factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _one_episode(factory, tmp_path)
+    with factory() as session:
+        library_id = session.scalars(select(Library.id)).one()
+    task_id = _task(factory, type=TaskType.THUMBNAIL, library_id=library_id)
+
+    def extract(source: Path, out: Path) -> bool:
+        _cancel(factory, task_id)  # cancelled while ffmpeg cut the image
+        _touch(out, b"jpg")
+        return True
+
+    monkeypatch.setattr(normalize_module, "extract_thumbnail", extract)
+    _run(factory, task_id, tmp_path)
+
+    with factory() as session:
+        assert session.scalars(select(Episode)).one().thumbnail_path is None

@@ -28,6 +28,7 @@ def enrich_library(
     force: bool = False,
     on_progress: ProgressFn | None = None,
     extra_languages: tuple[str, ...] = (),
+    before_save: Callable[[], None] | None = None,
 ) -> tuple[int, int]:
     """Fetch metadata for the library's series. By default only not-yet-enriched ones;
     force=True re-fetches all (e.g. after the metadata schema grows). Returns
@@ -56,6 +57,8 @@ def enrich_library(
         except httpx.HTTPError:
             failed += 1
             continue
+        if before_save is not None:
+            before_save()  # e.g. the worker's run check; it may stop the whole run
         series.external_id = metadata.external_id
         series.metadata_provider = metadata.provider
         series.cover_image_url = metadata.cover_image_url
