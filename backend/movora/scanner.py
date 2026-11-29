@@ -22,7 +22,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from movora.artifacts import (
+    CopyState,
     assets_dir,
+    copies_on_disk,
+    copy_state,
     has_local_copy,
     media_file_artifact_paths,
     release_episode_thumbnail,
@@ -130,8 +133,14 @@ class ScanPlan:
     end_updates: dict[int, int | None] = field(default_factory=dict)  # episode id -> range
     moves: list[tuple[int, Placement]] = field(default_factory=list)  # media file id -> slot
     new_files: list[tuple[str, Placement]] = field(default_factory=list)
-    artifacts: list[Path] = field(default_factory=list)  # generated files of the doomed
-    asset_dirs: list[Path] = field(default_factory=list)
+    # Per doomed record: its generated files, and its copy state when the plan was made.
+    artifacts: dict[int, list[Path]] = field(default_factory=dict)
+    asset_dirs: dict[int, Path] = field(default_factory=dict)
+    copy_states: dict[int, CopyState] = field(default_factory=dict)
+    # What the plan rests on, to re-check right before it is saved (see still_holds).
+    mounts: list[tuple[Path, tuple[int, str] | None]] = field(default_factory=list)
+    gone: list[str] = field(default_factory=list)  # doomed files under a prunable folder
+    removed: list[int] = field(default_factory=list)  # set by apply_scan: really dropped
 
 
 def scan_library(
@@ -155,10 +164,12 @@ def scan_library(
     plan: ScanPlan | None = None
     for _ in range(_REPLANS_MAX):
         try:
-            plan = plan_scan(session, library, title_prober, on_progress, data_dir)
-            break
+            candidate = plan_scan(session, library, title_prober, on_progress, data_dir)
         except PlanStale:
             continue
+        if still_holds(candidate):
+            plan = candidate
+            break
     if plan is None:  # still changing after every try: index nothing rather than guess
         return []
     new_ids = apply_scan(session, plan)
@@ -256,22 +267,37 @@ def plan_scan(
             continue
         plan.new_files.append((str(path), _placement(target, prober(path))))
 
-    # Reading titles can take minutes on a NAS. Before handing the plan over, confirm it
-    # still holds: the same mounts, and every file it would drop still gone — a share
-    # remounted, or a file back on disk, must not lose an entry and its history.
-    if any(walk.healthy and not _listing_still_valid(walk) for walk in walks):
-        raise PlanStale()
-    if any(
-        root_for(Path(media_file.path), prunable) is not None and Path(media_file.path).is_file()
-        for media_file in doomed
-    ):
-        raise PlanStale()
     plan.doomed = sorted(doomed_ids)
-    if data_dir is not None:
-        for media_file in doomed:
-            plan.artifacts.extend(media_file_artifact_paths(media_file, data_dir))
-            plan.asset_dirs.append(assets_dir(media_file.id, data_dir))
+    plan.mounts = [(walk.root, walk.mount_token) for walk in walks if walk.healthy]
+    plan.gone = [
+        media_file.path
+        for media_file in doomed
+        if root_for(Path(media_file.path), prunable) is not None
+    ]
+    for media_file in doomed:
+        plan.copy_states[media_file.id] = copy_state(media_file)
+        if data_dir is not None:
+            plan.artifacts[media_file.id] = media_file_artifact_paths(media_file, data_dir)
+            plan.asset_dirs[media_file.id] = assets_dir(media_file.id, data_dir)
+    # Reading titles can take minutes on a NAS: confirm the plan still holds before handing
+    # it over (the saver confirms it once more, right before taking the write lock).
+    if not still_holds(plan):
+        raise PlanStale()
     return plan
+
+
+def still_holds(plan: ScanPlan) -> bool:
+    """Is what the plan rests on still true? The same mounts under each folder, every file
+    it would drop still gone, and none of them with a local-only copy since — a share
+    remounted or a file back must not lose an entry, its history and its mp4. Filesystem
+    and mount table only, so it runs outside any write transaction."""
+    for root, token in plan.mounts:
+        state = mount_state(root)
+        if not state.ok or state.token != token or not storage_available(root):
+            return False
+    if any(Path(path).is_file() for path in plan.gone):
+        return False
+    return not any(copies_on_disk(state) for state in plan.copy_states.values())
 
 
 def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
@@ -280,13 +306,17 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
     library = session.get(Library, plan.library_id)
     if library is None:
         return []
+    plan.removed = []
     for media_file_id in plan.doomed:
         media_file = session.get(MediaFile, media_file_id)
-        # Checked again under the lock: the original may have been trashed (normalize's
-        # delete_original) since the plan was made, leaving Movora's copy the only one.
-        if media_file is not None and not has_local_copy(media_file):
-            release_episode_thumbnail(media_file)
-            session.delete(media_file)
+        # Compared under the lock, from the database alone: if the record's copies changed
+        # since the plan (its original trashed, a copy made), dropping it is no longer the
+        # decision the plan made — keep it; the next scan decides afresh.
+        if media_file is None or copy_state(media_file) != plan.copy_states.get(media_file_id):
+            continue
+        release_episode_thumbnail(media_file)
+        session.delete(media_file)
+        plan.removed.append(media_file_id)
     session.flush()
     for episode_id in plan.vacated:
         # Its content is gone: it goes with its progress, and no new file inherits it.
@@ -345,9 +375,13 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
 
 def remove_scan_artifacts(plan: ScanPlan) -> None:
     """Phase 3, after the commit: delete the generated files of the dropped records."""
-    unlink_paths(plan.artifacts)
-    for directory in plan.asset_dirs:
-        shutil.rmtree(directory, ignore_errors=True)
+    # Only the records the save really dropped: one it kept (its copies changed) keeps its
+    # mp4 — which may be the only playable copy left.
+    for media_file_id in plan.removed:
+        unlink_paths(plan.artifacts.get(media_file_id, []))
+        directory = plan.asset_dirs.get(media_file_id)
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def _placement(target: _Target, episode_title: str | None = None) -> Placement:

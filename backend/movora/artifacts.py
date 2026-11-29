@@ -46,6 +46,30 @@ def release_episode_thumbnail(media_file: MediaFile) -> None:
         episode.thumbnail_path = None
 
 
+CopyState = tuple[bool, str | None, tuple[str, ...]]
+
+
+def copy_state(media_file: MediaFile) -> CopyState:
+    """What the database says about a file's copies — trashed original or not, the
+    normalized path, the variants' paths — read without touching the filesystem. Taken
+    while deciding (outside any lock) and compared again under the write lock: if it
+    changed in between, the decision is no longer safe."""
+    return (
+        media_file.original_deleted,
+        media_file.normalized_path,
+        tuple(sorted(variant.path for variant in media_file.variants if variant.path)),
+    )
+
+
+def copies_on_disk(state: CopyState) -> bool:
+    """``has_local_copy`` for a snapshot: the original was trashed and one of Movora's
+    own copies is on disk. Filesystem only — run it outside any write transaction."""
+    original_deleted, normalized, variants = state
+    if not original_deleted:
+        return False
+    return any(Path(path).is_file() for path in (normalized, *variants) if path)
+
+
 def has_local_copy(media_file: MediaFile) -> bool:
     """True when the original was sent to the trash (``delete_original``) and Movora's own
     playable copy is the only one left — such a record must never be pruned as missing."""

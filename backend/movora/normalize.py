@@ -69,7 +69,13 @@ from movora.intro import (
 from movora.metadata import MetadataRegistry, TmdbProvider
 from movora.normalization import WEB_TARGET, RemuxFirstPlanner, needs_normalization
 from movora.recipes import DEFAULT_RECIPE, recipe_id_for
-from movora.scanner import PlanStale, apply_scan, plan_scan, remove_scan_artifacts
+from movora.scanner import (
+    PlanStale,
+    apply_scan,
+    plan_scan,
+    remove_scan_artifacts,
+    still_holds,
+)
 from movora.streaming import DirectPlayStrategy
 from movora.subtitles import (
     discover_tracks_cached,
@@ -907,6 +913,9 @@ class _Outcome:
 
     apply: Callable[[Session, Task], None]
     after: Callable[[sessionmaker[Session]], None] | None = None
+    # Re-checks, outside any transaction, that what the result rests on still holds; the
+    # saver calls it right before each attempt to take the write lock.
+    guard: Callable[[], bool] | None = None
 
 
 class _Replan(Exception):
@@ -914,6 +923,10 @@ class _Replan(Exception):
 
 
 _SAVE_DEADLINE_S = 120.0  # how long a result keeps trying to reach the database
+# A guarded result is saved only if the write lock came within this long of its guard
+# check: waiting longer, the world it checked may have moved on, so check again.
+_LOCK_FRESH_S = 0.5
+_STALE_LOCKS_MAX = 20  # that many slow locks in a row: plan again instead
 _REPLANS_MAX = 5  # a library edited this often during one scan is re-queued instead
 
 _log = logging.getLogger(__name__)
@@ -939,6 +952,7 @@ def _save_task_outcome(
     apply: Callable[[Session, Task], None],
     *,
     deadline_s: float | None = None,
+    guard: Callable[[], bool] | None = None,
 ) -> bool:
     """Write ``apply`` (result + final state) in a fresh session and commit; on a lost race
     for the write lock, back off and try again with another fresh session — the plan it
@@ -952,12 +966,23 @@ def _save_task_outcome(
     delay = 0.25
     limit = _SAVE_DEADLINE_S if deadline_s is None else deadline_s
     deadline = time.monotonic() + limit
+    slow_locks = 0
     while True:
         try:
             with session_factory() as session:
+                if guard is not None and not guard():
+                    raise _Replan()  # what the result rests on changed: work it out again
+                asked = time.monotonic()
                 # First statement: claim the row for this run AND take the write lock, so it
                 # can't be replaced between this check and the commit.
                 _write_run(session, task_id, token, run_token=token)
+                if guard is not None and time.monotonic() - asked > _LOCK_FRESH_S:
+                    # The lock took a while: the guard's answer is old. Let go and look again.
+                    session.rollback()
+                    slow_locks += 1
+                    if slow_locks >= _STALE_LOCKS_MAX:
+                        raise _Replan()
+                    continue
                 task = session.get(Task, task_id)
                 if task is None:
                     raise _Cancelled()
@@ -1017,7 +1042,9 @@ def _process_task(
                 # Whatever the runner's session still holds must not block the save below
                 # (it would be this very worker's own write lock).
                 session.rollback()
-            if not _save_task_outcome(session_factory, task_id, token, outcome.apply):
+            if not _save_task_outcome(
+                session_factory, task_id, token, outcome.apply, guard=outcome.guard
+            ):
                 _record_failure(session_factory, task_id, token, "database busy: not saved")
                 return
             if outcome.after is not None:
@@ -1324,7 +1351,7 @@ def _run_scan_task(session: Session, task: Task, output_dir: Path) -> _Outcome:
     def after(session_factory: sessionmaker[Session]) -> None:
         remove_scan_artifacts(plan)
 
-    return _Outcome(apply, after)
+    return _Outcome(apply, after, guard=lambda: still_holds(plan))
 
 
 def _consume_rescan_request(session: Session, library_id: int) -> bool:

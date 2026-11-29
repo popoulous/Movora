@@ -1129,7 +1129,7 @@ def test_requeueing_orphans_waits_out_a_lock_instead_of_stopping_the_worker(
 # --- review round 2 ---------------------------------------------------------------------
 
 
-def test_removing_a_folder_decides_on_local_copies_under_the_lock(
+def test_a_trash_while_removing_a_folder_never_costs_the_mp4(
     tmp_path: Path, factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The worker trashing an original right after the request checked for local-only
@@ -1154,21 +1154,24 @@ def test_removing_a_folder_decides_on_local_copies_under_the_lock(
     trashed: list[str] = []
     monkeypatch.setattr(normalize_module, "preserve_embedded_assets", lambda *_a: None)
     monkeypatch.setattr(normalize_module, "send2trash", trashed.append)
-    from movora.artifacts import has_local_copy as real_check
+    from movora.artifacts import copies_on_disk as real_check
 
     raced: list[bool] = []
 
-    def check_while_the_worker_trashes(media_file: MediaFile) -> bool:
+    def check_while_the_worker_trashes(state: Any) -> bool:
         if not raced:
             raced.append(True)  # the worker's delete_original, right now
             normalize_module._delete_original(factory, media_id, tmp_path / "assets")
-        return real_check(media_file)
+        return real_check(state)
 
-    monkeypatch.setattr("movora.api.routes.has_local_copy", check_while_the_worker_trashes)
-    assert client.delete(f"{url}/{folder_id}").status_code == 200
-
-    assert raced and trashed == []  # the trash had to wait, then found nothing to trash
-    assert original.exists()
+    monkeypatch.setattr("movora.api.routes.copies_on_disk", check_while_the_worker_trashes)
+    # The trash landed between the check and the delete: the request sees its copy state
+    # change under the lock, decides again, and now asks for the confirmation.
+    response = client.delete(f"{url}/{folder_id}")
+    assert raced
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"code": "local_copies", "count": 1}
+    assert (tmp_path / "data" / "normalized" / f"{media_id}.mp4").exists()
 
 
 def test_a_file_back_during_title_reads_keeps_its_entry(
@@ -1296,3 +1299,135 @@ def test_a_cancelled_thumbnail_run_saves_nothing(
 
     with factory() as session:
         assert session.scalars(select(Episode)).one().thumbnail_path is None
+
+
+# --- review round 3 ---------------------------------------------------------------------
+
+
+def _trashed_with_missing_copy(
+    factory: sessionmaker[Session], tmp_path: Path
+) -> tuple[int, Path, Path, Path]:
+    """An episode whose original was trashed and whose mp4 is (for now) missing — so a
+    scan plans to drop it — plus a second file that keeps the folder non-empty."""
+    from movora.scanner import scan_library
+
+    root = tmp_path / "lib"
+    original = _touch(root / "Show" / "Show - 01.mkv")
+    _touch(root / "Show" / "Show - 02.mkv")
+    library_id = _library(factory, root)
+    with factory() as session:
+        library = session.get(Library, library_id)
+        assert library is not None
+        scan_library(session, library, title_prober=lambda _p: None)
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(original)))
+        assert media is not None
+        mp4 = tmp_path / "data" / "normalized" / f"{media.id}.mp4"
+        media.normalized_path = str(mp4)
+        media.original_deleted = True
+        session.commit()
+        media_id = media.id
+    original.unlink()  # in the trash; the mp4 is not there yet
+    return library_id, root, mp4, Path(str(media_id))
+
+
+def test_a_kept_record_keeps_its_mp4(tmp_path: Path, factory: sessionmaker[Session]) -> None:
+    """The mp4 came back before the save: the record is kept — and its mp4 must not be
+    deleted by the cleanup that the stale plan had queued for it."""
+    from movora.scanner import scan_library
+
+    library_id, root, mp4, _ = _trashed_with_missing_copy(factory, tmp_path)
+    _touch(root / "Show" / "Show - 03.mkv")  # makes the scan read a title
+    restored: list[bool] = []
+
+    def title(_path: Path) -> str | None:
+        if not restored:
+            restored.append(True)
+            _touch(mp4, b"mp4")  # the copy is back while titles are read
+        return None
+
+    with factory() as session:
+        library = session.get(Library, library_id)
+        assert library is not None
+        scan_library(session, library, title_prober=title, data_dir=tmp_path / "data")
+        kept = session.scalar(select(MediaFile).where(MediaFile.normalized_path == str(mp4)))
+        assert kept is not None
+    assert mp4.exists()
+
+
+def test_a_file_back_while_the_save_waits_for_the_lock_keeps_its_entry(
+    tmp_path: Path, factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan was confirmed after the titles; then the save waited on another writer,
+    and the missing file came back meanwhile. The save must not apply that stale plan."""
+    from movora.db.models import WatchState
+
+    root = tmp_path / "lib"
+    returning = _touch(root / "Show" / "Show - 01.mkv")
+    _touch(root / "Show" / "Show - 02.mkv")
+    library_id = _library(factory, root)
+    monkeypatch.setattr(scanner_module, "probe_container_title", lambda _p: None)
+    _run(factory, _task(factory, type=TaskType.SCAN, library_id=library_id), tmp_path)
+    with factory() as session:
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(returning)))
+        assert media is not None
+        record_watch(session, current_user(session), media.episode_id, position_seconds=456.0)
+        session.commit()
+
+    aside = returning.rename(tmp_path / "aside.mkv")
+    other = HeldLock(tmp_path / "lock.db")
+    from movora.scanner import still_holds as real_holds
+
+    calls: list[int] = []
+
+    def holds_then_the_nas_returns(plan: Any) -> bool:
+        answer = real_holds(plan)
+        calls.append(1)
+        if len(calls) == 1:  # the saver's first look: true — then the wait for the lock
+            other.take()
+            threading.Timer(0.3, lambda: aside.rename(returning)).start()
+            other.release_after(1.0)
+        return answer
+
+    monkeypatch.setattr("movora.normalize.still_holds", holds_then_the_nas_returns)
+    _run(factory, _task(factory, type=TaskType.SCAN, library_id=library_id), tmp_path)
+
+    with factory() as session:
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(returning)))
+        assert media is not None
+        state = session.scalar(select(WatchState).where(WatchState.episode_id == media.episode_id))
+        assert state is not None and state.position_seconds == 456.0
+
+
+def test_removing_a_folder_checks_files_outside_the_write_lock(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    probe: LockProbe,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    disk_a, disk_b = tmp_path / "a", tmp_path / "b"
+    _touch(disk_a / "Alpha" / "Alpha - 01.mkv")
+    original = _touch(disk_b / "Beta" / "Beta - 01.mkv")
+    client = _client(tmp_path)
+    library = client.post(
+        "/api/libraries", json={"path": str(disk_a), "name": "A", "kind": "anime"}
+    ).json()
+    url = f"/api/libraries/{library['id']}/folders"
+    folder_id = client.post(url, json={"path": str(disk_b)}).json()["extra_folders"][0]["id"]
+    with factory() as session:
+        media = session.scalar(select(MediaFile).where(MediaFile.path == str(original.resolve())))
+        assert media is not None
+        media.normalized_path = str(_touch(tmp_path / "data" / "normalized" / f"{media.id}.mp4"))
+        media.original_deleted = True  # a local-only copy: the check reads the file
+        session.commit()
+
+    real_is_file = Path.is_file
+
+    def is_file(self: Path) -> bool:
+        if self.suffix == ".mp4":
+            probe.check(f"is_file {self.name}")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    response = client.delete(f"{url}/{folder_id}", params={"confirm_local_copies": "true"})
+    assert response.status_code == 200
+    assert probe.calls and probe.violations == []

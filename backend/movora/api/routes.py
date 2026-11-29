@@ -52,8 +52,10 @@ from movora.api.schemas import (
     WatchStateUpdate,
 )
 from movora.artifacts import (
+    CopyState,
     assets_dir,
-    has_local_copy,
+    copies_on_disk,
+    copy_state,
     media_file_artifact_paths,
     release_episode_thumbnail,
     unlink_paths,
@@ -196,6 +198,33 @@ def _reject_conflict(session: Session, path: Path) -> None:
             raise HTTPException(status_code=409, detail=f"overlaps the library folder {raw}")
 
 
+_DECIDE_ATTEMPTS = 5
+
+
+def _folder_contents(
+    session: Session, library_id: int, folder_id: int
+) -> tuple[list[MediaFile], dict[int, CopyState]] | None:
+    """The media files indexed from a library folder and their copy states (database
+    only), or None if the folder is no longer the library's."""
+    folder = session.get(LibraryFolder, folder_id)
+    if folder is None or folder.library_id != library_id:
+        return None
+    root = Path(folder.path)
+    files = [
+        media_file
+        for media_file in session.scalars(
+            select(MediaFile)
+            .join(Episode)
+            .join(Season)
+            .join(Series)
+            .where(Series.library_id == library_id)
+            .options(selectinload(MediaFile.variants))
+        )
+        if root_for(Path(media_file.path), [root]) is not None
+    ]
+    return files, {media_file.id: copy_state(media_file) for media_file in files}
+
+
 def _request_rescan(session: Session, library_id: int) -> None:
     """Raise the library's rescan request with an explicit UPDATE. An ORM assignment
     would send nothing when the session already holds True — while the worker may have
@@ -283,31 +312,31 @@ def remove_library_folder(
     whatever state its disk is in (the originals are untouched). Episodes whose original
     was deliberately deleted live on only as Movora's own copy; dropping those needs
     ``confirm_local_copies``, otherwise the answer is 409 with how many there are."""
-    # Write first: it takes the lock, so nothing below can change while this request
-    # decides. Without it, the worker could trash an original right after the check for
-    # local-only copies, and its normalized mp4 — then the only copy — would go here
-    # without the confirmation that check exists for.
-    _request_rescan(session, library_id)
+    # Two phases, so files are only looked at outside the write lock. First, with no lock:
+    # what the folder holds and which of it lives on only as Movora's own copy (that check
+    # reads files). Then, under the lock: confirm from the database alone that none of it
+    # changed meanwhile — the worker trashing an original right after the check would
+    # otherwise have this request delete the mp4, the only copy left, unconfirmed.
+    for _ in range(_DECIDE_ATTEMPTS):
+        seen = _folder_contents(session, library_id, folder_id)
+        session.rollback()  # end the read; nothing is held while the files are checked
+        if seen is None:
+            raise HTTPException(status_code=404, detail="folder not found")
+        local_only = sum(1 for state in seen[1].values() if copies_on_disk(state))
+        if local_only and not confirm_local_copies:
+            raise HTTPException(
+                status_code=409, detail={"code": "local_copies", "count": local_only}
+            )
+        _request_rescan(session, library_id)  # takes the write lock
+        now = _folder_contents(session, library_id, folder_id)
+        if now is not None and now[1] == seen[1]:
+            break
+        session.rollback()  # something changed while deciding: decide again
+    else:
+        raise HTTPException(status_code=503, detail="the folder keeps changing; try again")
     folder = session.get(LibraryFolder, folder_id)
-    if folder is None or folder.library_id != library_id:
-        session.rollback()
-        raise HTTPException(status_code=404, detail="folder not found")
-    root = Path(folder.path)
-    affected = [
-        media_file
-        for media_file in session.scalars(
-            select(MediaFile)
-            .join(Episode)
-            .join(Season)
-            .join(Series)
-            .where(Series.library_id == library_id)
-        )
-        if root_for(Path(media_file.path), [root]) is not None
-    ]
-    local_only = sum(1 for media_file in affected if has_local_copy(media_file))
-    if local_only and not confirm_local_copies:
-        session.rollback()
-        raise HTTPException(status_code=409, detail={"code": "local_copies", "count": local_only})
+    assert folder is not None  # just confirmed under the lock
+    affected = now[0]
     data_dir = request.app.state.settings.data_dir
     media_file_ids = {media_file.id for media_file in affected}
     # Same order as a library delete: gather paths while the rows are attached, delete the
