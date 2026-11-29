@@ -20,7 +20,8 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router-do
 
 import { ActivityContext } from "../ActivityContext";
 import { useAuth } from "../AuthContext";
-import { api, type Library, type LibraryKind, type Task } from "../api";
+import { api, type Library, type LibraryKind } from "../api";
+import { useTaskActivity } from "../hooks/useTaskActivity";
 import { useTvMode } from "../hooks/useTvMode";
 import { LibrariesContext } from "../LibrariesContext";
 import { ActivityBell } from "./ActivityBell";
@@ -81,63 +82,8 @@ export function Layout(): JSX.Element {
 
   const isAdmin = user?.role === "admin";
 
-  // Activity polling:
-  //   Admin  → full task list (fast poll while busy, cancel button works)
-  //   Viewer → lightweight busy flag only (no task details / file paths exposed)
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [optimistic, setOptimistic] = useState(false);
-  const boostUntil = useRef(0);
-  const pollNow = useRef<() => void>(() => undefined);
-
-  useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    if (isAdmin) {
-      const tick = (): void => {
-        api
-          .listTasks()
-          .then((next) => {
-            if (!active) return;
-            setTasks(next);
-            const isBusy = next.some((task) => task.status === "running" || task.status === "pending");
-            if (isBusy) setOptimistic(false);
-            const fast = isBusy || Date.now() < boostUntil.current;
-            timer = setTimeout(tick, fast ? 1500 : 8000);
-          })
-          .catch(() => {
-            if (active) timer = setTimeout(tick, 8000);
-          });
-      };
-      pollNow.current = () => { clearTimeout(timer); tick(); };
-      tick();
-    } else {
-      const tick = (): void => {
-        api
-          .tasksBusy()
-          .then((isBusy) => { if (active) setBusy(isBusy); })
-          .catch(() => undefined)
-          .finally(() => { if (active) timer = setTimeout(tick, 10000); });
-      };
-      tick();
-    }
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [isAdmin]);
-
-  const refreshSoon = useCallback(() => {
-    boostUntil.current = Date.now() + 30000;
-    setOptimistic(true);
-    pollNow.current();
-    window.setTimeout(() => setOptimistic(false), 12000);
-  }, []);
-
-  const running =
-    optimistic ||
-    busy ||
-    tasks.some((task) => task.status === "running" || task.status === "pending");
+  // Activity polling (see useTaskActivity): full task list for admins, a busy flag otherwise.
+  const { tasks, running, refreshSoon } = useTaskActivity(isAdmin);
 
   // Keep the sidebar library counts fresh: while background work (e.g. a scan adding items)
   // runs, refresh them periodically, and once more when it settles. listLibraries returns the
