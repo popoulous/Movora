@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-timeout>=2.3", "ruff>=0.6", "mypy>=1.11"]
+dev = ["pytest>=8.0", "pytest-timeout>=2.3", "httpx2>=2.16", "ruff>=0.6", "mypy>=1.11"]
 tray = ["pystray>=0.19", "pillow>=10.0"]  # tools/movora_tray.pyw (Windows tray launcher)
 
 [build-system]
@@ -67,4 +67,5 @@ pythonpath = ["."]
 addopts = "-q"
 # A test that hangs (a lock never released, a wait that never ends) fails by name, fast.
 timeout = 120
-filterwarnings = ["ignore:Using `httpx`"]
+# A warning is a failure: deprecations and SQLAlchemy warnings must be fixed, not silenced.
+filterwarnings = ["error"]

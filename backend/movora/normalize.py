@@ -253,23 +253,30 @@ def _ffmpeg_transcode(
         errors="replace",
     )
     global _active
-    with _active_lock:
-        _active = (media_file_id, proc)
-    try:
-        if on_start is not None:
-            on_start(proc.pid)  # record the pid so another process can cancel it
-        _track_progress(proc, duration, on_progress)
-        stderr = proc.stderr.read() if proc.stderr is not None else ""
-        if proc.wait() != 0:
-            raise RuntimeError(f"ffmpeg failed: {stderr[-500:]}")
-        if not verify(probe_media(partial)):
-            raise RuntimeError("transcoded output failed verification")
-    except BaseException:
-        partial.unlink(missing_ok=True)  # killed/failed/cancelled — drop the partial
-        raise
-    finally:
+    with proc:  # closes the pipes and reaps the process, whatever happens below
         with _active_lock:
-            _active = None
+            _active = (media_file_id, proc)
+        try:
+            if on_start is not None:
+                on_start(proc.pid)  # record the pid so another process can cancel it
+            _track_progress(proc, duration, on_progress)
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+            if proc.wait() != 0:
+                raise RuntimeError(f"ffmpeg failed: {stderr[-500:]}")
+            if not verify(probe_media(partial)):
+                raise RuntimeError("transcoded output failed verification")
+        except BaseException:
+            # A run that stops early (its task was replaced, a report failed) must not
+            # leave ffmpeg transcoding on its own: stop it before dropping the partial
+            # (which Windows won't delete while ffmpeg still holds it open).
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            partial.unlink(missing_ok=True)  # killed/failed/cancelled — drop the partial
+            raise
+        finally:
+            with _active_lock:
+                _active = None
     partial.replace(output)
 
 
