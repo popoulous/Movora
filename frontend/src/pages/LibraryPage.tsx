@@ -36,7 +36,7 @@ export function LibraryPage(): JSX.Element {
   const libraryId = Number(id);
   const navigate = useNavigate();
   const { libraries, reload } = useLibraries();
-  const { running } = useActivity();
+  const { running, refreshSoon } = useActivity();
   const library = libraries.find((item) => item.id === libraryId) ?? null;
   const kind: LibraryKind = library?.kind ?? "anime";  // drives the kind-specific copy
 
@@ -75,6 +75,9 @@ export function LibraryPage(): JSX.Element {
     action()
       .then(() => {
         setBusy(null);
+        // The task was queued: show the activity at once and poll fast for a while, or a
+        // scan that finishes between two idle polls would never show up at all.
+        refreshSoon();
         load();
       })
       .catch(fail);
