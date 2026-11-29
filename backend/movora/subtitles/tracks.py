@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from movora.artifacts import owned, require_owned
 from movora.subtitles.encoding import normalize_bytes
 
 SUBTITLE_EXTENSIONS = {".ass", ".srt"}
@@ -209,8 +210,8 @@ def extract_fonts(
     if exe is None:
         return []
     fonts = discover_fonts(media_path)
-    if not fonts:
-        return []
+    if not fonts or not all(owned(dest_dir / font.filename) for font in fonts):
+        return []  # never dump an attachment over someone's file
     dest_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
     for font in fonts:
@@ -249,38 +250,6 @@ def extract_embedded(
     return result.stdout
 
 
-def preserve_embedded_assets(
-    media_path: Path,
-    dest_dir: Path,
-    *,
-    ffmpeg_path: str | None = None,
-    ffprobe_path: str | None = None,
-) -> None:
-    """Extract embedded subtitles + fonts and copy sidecars into dest_dir.
-
-    Run before deleting an original so the soft subtitles (and the fonts they need)
-    survive. Subtitle files are named with the original stem so a later
-    ``discover_sidecar`` on dest_dir finds them.
-    """
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    stem = media_path.stem
-    for track in discover_embedded(media_path, ffprobe_path=ffprobe_path):
-        index_str = track.id.partition(":")[2].partition(":")[0]  # "embedded:<index>:<fmt>"
-        try:
-            content = extract_embedded(
-                media_path, int(index_str), track.fmt, ffmpeg_path=ffmpeg_path
-            )
-        except (RuntimeError, ValueError):
-            continue
-        lang = f".{track.language}" if track.language else ""
-        (dest_dir / f"{stem}.{index_str}{lang}.{track.fmt}").write_text(content, encoding="utf-8")
-    for track in discover_sidecar(media_path):
-        source = media_path.parent / track.id.partition(":")[2]
-        if source.is_file():
-            shutil.copy2(source, dest_dir / source.name)
-    extract_fonts(media_path, dest_dir, ffmpeg_path=ffmpeg_path)
-
-
 def _embedded_cache_path(cache_dir: Path, index_str: str, fmt: str) -> Path:
     # A bare name (not the media stem) so discover_sidecar never picks a cache file up as a track.
     return cache_dir / f"embedded.{index_str}.{'ass' if fmt == 'ass' else 'srt'}"
@@ -310,8 +279,9 @@ def _cache_write(path: Path, text: str) -> None:
     first to finish wins.
     """
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+        require_owned(path, tmp)  # an OSError: the cache is skipped, the content served
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text, encoding="utf-8")
         try:
             tmp.replace(path)

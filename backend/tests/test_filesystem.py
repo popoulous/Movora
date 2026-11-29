@@ -27,7 +27,7 @@ def test_invalid_path_raises_oserror() -> None:
 
 def test_fs_endpoint(tmp_path: Path) -> None:
     (tmp_path / "anime").mkdir()
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
 
     ok = client.get("/api/fs", params={"path": str(tmp_path)})
     assert ok.status_code == 200

@@ -10,7 +10,7 @@ from movora.config import Settings
 
 
 def _client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app(Settings(database_path=tmp_path / "t.db", secret_key="x")))
+    return TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db", secret_key="x")))
 
 
 def test_lists_samples_with_required_fields(tmp_path: Path) -> None:
@@ -47,7 +47,7 @@ def test_unknown_sample_is_404(tmp_path: Path) -> None:
 
 def test_samples_need_no_auth(tmp_path: Path) -> None:
     # The probe runs around pairing; the endpoint must not sit behind the auth gate.
-    app = create_app(Settings(database_path=tmp_path / "t.db", secret_key="x"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db", secret_key="x"))
     client = TestClient(app)
     app.dependency_overrides.clear()  # drop the test auth bypass -> real gate
     assert client.get("/api/capabilities/samples").status_code == 200

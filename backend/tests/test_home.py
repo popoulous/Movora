@@ -21,7 +21,7 @@ def _seed(session: Session) -> tuple[int, int]:
 
 
 def test_home_empty_is_ok(tmp_path: Path) -> None:
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     home = client.get("/api/home").json()
     assert home["hero"] is None
     assert home["stats"]["series_count"] == 0
@@ -29,7 +29,7 @@ def test_home_empty_is_ok(tmp_path: Path) -> None:
 
 
 def test_home_reflects_watch_progress(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         series_id, first_episode_id = _seed(session)

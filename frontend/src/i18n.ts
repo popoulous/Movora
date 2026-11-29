@@ -83,9 +83,6 @@ const en = {
     autoNormalize: "Auto-optimize new media on scan",
     autoNormalizeDesc:
       "Convert newly scanned media to a browser-playable mp4 (H.264/AAC). Off by default — you can also optimize per title from its page, or with the button below. Originals are kept.",
-    deleteOriginal: "Delete the original after optimizing",
-    deleteOriginalDesc:
-      "Once a file is verified and optimized, move the original to the OS trash to save space. Embedded subtitles and fonts are preserved first.",
     normalizeAll: "Normalize everything now",
     normalizeAllStarted: "Started — watch the activity bell",
     libraryTitle: "Library",
@@ -98,11 +95,6 @@ const en = {
       "When you open an episode a TV or browser can't play directly (10-bit, DTS, MPEG-TS…), build a playable version on demand — and the next few ahead — so playback starts as soon as it's ready. Off: such episodes show as not playable.",
     prepareAhead: "Prepared ahead",
     prepareAheadDesc: "How many upcoming episodes to optimize in advance.",
-    deviceRetention: "Auto-rotate old versions",
-    deviceRetentionDesc:
-      "Delete device versions outside the window around what's being watched, to save space. The original files are never touched.",
-    retainBehind: "Kept behind",
-    retainBehindDesc: "How many already-watched episodes to keep optimized before rotating them out.",
     deviceUnsupported: "Needs optimizing:",
     deviceVariants: "{{count}} device version(s) built",
     optimizeTitle: "Optimization status",
@@ -407,9 +399,6 @@ const hu: typeof en = {
     autoNormalize: "Új média automatikus optimalizálása szkenneléskor",
     autoNormalizeDesc:
       "A szkenneléskor talált új médiát böngészőben lejátszható mp4-re (H.264/AAC) alakítja. Alapból KI — címenként is optimalizálhatsz az adatlapon, vagy a lenti gombbal. Az eredetik megmaradnak.",
-    deleteOriginal: "Eredeti törlése optimalizálás után",
-    deleteOriginalDesc:
-      "A verifikált, optimalizált fájl után az eredetit a rendszer Lomtárába mozgatja a helyspórolásért. A beágyazott feliratok és fontok előbb megőrződnek.",
     normalizeAll: "Mindet normalizáld most",
     normalizeAllStarted: "Elindítva — nézd az aktivitás-harangot",
     libraryTitle: "Könyvtár",
@@ -422,11 +411,6 @@ const hu: typeof en = {
       "Ha olyan részt indítasz, amit a TV vagy a böngésző nem tud közvetlenül lejátszani (10-bit, DTS, MPEG-TS…), a háttérben legyártjuk a lejátszható verzióját — és a következő párat előre — így amint kész, indul. Kikapcsolva az ilyen rész nem játszható.",
     prepareAhead: "Előre legyártva",
     prepareAheadDesc: "Hány következő részt optimalizáljunk előre.",
-    deviceRetention: "Régi verziók automatikus rotálása",
-    deviceRetentionDesc:
-      "A nézett rész körüli ablakon kívül eső eszköz-verziók törlése helyspórolás miatt. Az eredeti fájlokhoz soha nem nyúlunk.",
-    retainBehind: "Hátrafelé megtartva",
-    retainBehindDesc: "Hány már megnézett részt tartsunk meg optimalizálva, mielőtt kirotálnánk.",
     deviceUnsupported: "Optimalizálandó:",
     deviceVariants: "{{count}} eszköz-verzió legyártva",
     optimizeTitle: "Optimalizáltság",
@@ -731,9 +715,6 @@ const de: typeof en = {
     autoNormalize: "Neue Medien beim Scan automatisch optimieren",
     autoNormalizeDesc:
       "Neu gescannte Medien in ein browserfähiges mp4 (H.264/AAC) umwandeln. Standardmäßig aus — du kannst auch pro Titel oder mit der Schaltfläche unten optimieren. Originale bleiben erhalten.",
-    deleteOriginal: "Original nach dem Optimieren löschen",
-    deleteOriginalDesc:
-      "Sobald eine Datei geprüft und optimiert ist, das Original in den Papierkorb verschieben, um Platz zu sparen. Eingebettete Untertitel und Schriften werden vorher gesichert.",
     normalizeAll: "Jetzt alles normalisieren",
     normalizeAllStarted: "Gestartet — beobachte die Aktivitätsglocke",
     libraryTitle: "Bibliothek",
@@ -746,12 +727,6 @@ const de: typeof en = {
       "Wenn du eine Folge öffnest, die ein Fernseher oder Browser nicht direkt abspielen kann (10-Bit, DTS, MPEG-TS…), wird bei Bedarf eine abspielbare Fassung erzeugt — und die nächsten gleich mit —, damit die Wiedergabe sofort startet. Aus: solche Folgen gelten als nicht abspielbar.",
     prepareAhead: "Im Voraus vorbereitet",
     prepareAheadDesc: "Wie viele kommende Folgen im Voraus optimiert werden.",
-    deviceRetention: "Alte Fassungen automatisch aufräumen",
-    deviceRetentionDesc:
-      "Gerätefassungen außerhalb des Fensters um das Geschaute löschen, um Platz zu sparen. Die Originaldateien bleiben unangetastet.",
-    retainBehind: "Rückwärts behalten",
-    retainBehindDesc:
-      "Wie viele bereits gesehene Folgen optimiert bleiben, bevor sie aufgeräumt werden.",
     deviceUnsupported: "Muss optimiert werden:",
     deviceVariants: "{{count}} Gerätefassung(en) erstellt",
     optimizeTitle: "Optimierungsstatus",
@@ -1060,9 +1035,6 @@ const fr: typeof en = {
     autoNormalize: "Optimiser automatiquement les nouveaux médias",
     autoNormalizeDesc:
       "Convertir les médias nouvellement analysés en mp4 lisible par le navigateur (H.264/AAC). Désactivé par défaut — tu peux aussi optimiser depuis la page d'un titre ou avec le bouton ci-dessous. Les originaux sont conservés.",
-    deleteOriginal: "Supprimer l'original après optimisation",
-    deleteOriginalDesc:
-      "Une fois un fichier vérifié et optimisé, déplacer l'original vers la corbeille pour gagner de la place. Les sous-titres et polices intégrés sont préservés au préalable.",
     normalizeAll: "Tout normaliser maintenant",
     normalizeAllStarted: "Démarré — surveille la cloche d'activité",
     libraryTitle: "Bibliothèque",
@@ -1075,12 +1047,6 @@ const fr: typeof en = {
       "Quand tu ouvres un épisode qu'un téléviseur ou un navigateur ne peut pas lire directement (10 bits, DTS, MPEG-TS…), une version lisible est créée à la demande — ainsi que les suivantes — pour que la lecture démarre dès qu'elle est prête. Désactivé : ces épisodes apparaissent comme non lisibles.",
     prepareAhead: "Préparés à l'avance",
     prepareAheadDesc: "Combien d'épisodes à venir optimiser à l'avance.",
-    deviceRetention: "Rotation automatique des anciennes versions",
-    deviceRetentionDesc:
-      "Supprimer les versions d'appareil hors de la fenêtre autour de ce qui est regardé, pour gagner de la place. Les fichiers originaux ne sont jamais touchés.",
-    retainBehind: "Conservés en arrière",
-    retainBehindDesc:
-      "Combien d'épisodes déjà vus rester optimisés avant d'être retirés.",
     deviceUnsupported: "À optimiser :",
     deviceVariants: "{{count}} version(s) d'appareil créée(s)",
     optimizeTitle: "État de l'optimisation",
@@ -1389,9 +1355,6 @@ const es: typeof en = {
     autoNormalize: "Optimizar automáticamente los medios nuevos",
     autoNormalizeDesc:
       "Convertir los medios recién escaneados a un mp4 reproducible en el navegador (H.264/AAC). Desactivado por defecto — también puedes optimizar desde la página de cada título o con el botón de abajo. Los originales se conservan.",
-    deleteOriginal: "Eliminar el original tras optimizar",
-    deleteOriginalDesc:
-      "Cuando un archivo esté verificado y optimizado, mover el original a la papelera para ahorrar espacio. Los subtítulos y tipografías incrustados se preservan antes.",
     normalizeAll: "Normalizar todo ahora",
     normalizeAllStarted: "Iniciado — mira la campana de actividad",
     libraryTitle: "Biblioteca",
@@ -1404,12 +1367,6 @@ const es: typeof en = {
       "Cuando abres un episodio que un televisor o navegador no puede reproducir directamente (10 bits, DTS, MPEG-TS…), se crea una versión reproducible bajo demanda — y también los siguientes — para que la reproducción empiece en cuanto esté lista. Desactivado: esos episodios aparecen como no reproducibles.",
     prepareAhead: "Preparados por adelantado",
     prepareAheadDesc: "Cuántos episodios próximos optimizar por adelantado.",
-    deviceRetention: "Rotar automáticamente las versiones antiguas",
-    deviceRetentionDesc:
-      "Eliminar las versiones de dispositivo fuera de la ventana alrededor de lo que se está viendo, para ahorrar espacio. Los archivos originales nunca se tocan.",
-    retainBehind: "Conservados hacia atrás",
-    retainBehindDesc:
-      "Cuántos episodios ya vistos permanecen optimizados antes de rotarse.",
     deviceUnsupported: "Necesita optimización:",
     deviceVariants: "{{count}} versión(es) de dispositivo creada(s)",
     optimizeTitle: "Estado de la optimización",
@@ -1718,9 +1675,6 @@ const it: typeof en = {
     autoNormalize: "Ottimizza automaticamente i nuovi media",
     autoNormalizeDesc:
       "Converte i media appena scansionati in un mp4 riproducibile dal browser (H.264/AAC). Disattivato per impostazione predefinita — puoi anche ottimizzare dalla pagina di un titolo o con il pulsante qui sotto. Gli originali vengono mantenuti.",
-    deleteOriginal: "Elimina l'originale dopo l'ottimizzazione",
-    deleteOriginalDesc:
-      "Una volta verificato e ottimizzato un file, sposta l'originale nel cestino per risparmiare spazio. I sottotitoli e i caratteri incorporati vengono prima preservati.",
     normalizeAll: "Normalizza tutto adesso",
     normalizeAllStarted: "Avviato — guarda la campanella delle attività",
     libraryTitle: "Libreria",
@@ -1733,12 +1687,6 @@ const it: typeof en = {
       "Quando apri un episodio che un televisore o un browser non può riprodurre direttamente (10 bit, DTS, MPEG-TS…), viene creata una versione riproducibile su richiesta — e anche i successivi — così la riproduzione parte appena è pronta. Disattivato: quegli episodi risultano non riproducibili.",
     prepareAhead: "Preparati in anticipo",
     prepareAheadDesc: "Quanti episodi successivi ottimizzare in anticipo.",
-    deviceRetention: "Ruota automaticamente le versioni vecchie",
-    deviceRetentionDesc:
-      "Elimina le versioni per dispositivo fuori dalla finestra attorno a ciò che stai guardando, per risparmiare spazio. I file originali non vengono mai toccati.",
-    retainBehind: "Conservati indietro",
-    retainBehindDesc:
-      "Quanti episodi già visti restano ottimizzati prima di essere ruotati via.",
     deviceUnsupported: "Da ottimizzare:",
     deviceVariants: "{{count}} versione/i per dispositivo create",
     optimizeTitle: "Stato dell'ottimizzazione",
@@ -2047,9 +1995,6 @@ const ja: typeof en = {
     autoNormalize: "スキャン時に新しいメディアを自動最適化",
     autoNormalizeDesc:
       "新しくスキャンしたメディアをブラウザーで再生できる mp4（H.264/AAC）に変換します。既定はオフ — 作品ページや下のボタンからも最適化できます。元ファイルは保持されます。",
-    deleteOriginal: "最適化後に元ファイルを削除",
-    deleteOriginalDesc:
-      "ファイルの検証と最適化が済んだら、容量を空けるために元ファイルをゴミ箱へ移動します。埋め込み字幕とフォントは事前に保存されます。",
     normalizeAll: "今すぐすべて正規化",
     normalizeAllStarted: "開始しました — アクティビティのベルをご確認ください",
     libraryTitle: "ライブラリ",
@@ -2062,11 +2007,6 @@ const ja: typeof en = {
       "テレビやブラウザーが直接再生できないエピソード（10bit、DTS、MPEG-TS など）を開くと、再生可能な版を必要に応じて作成します。続く数話も併せて用意するため、準備でき次第すぐ再生が始まります。オフの場合、それらは再生不可と表示されます。",
     prepareAhead: "先読みして準備",
     prepareAheadDesc: "先のエピソードをいくつ前もって最適化するか。",
-    deviceRetention: "古い版を自動整理",
-    deviceRetentionDesc:
-      "視聴中の前後の範囲から外れたデバイス版を削除して容量を節約します。元ファイルには一切触れません。",
-    retainBehind: "後方に残す数",
-    retainBehindDesc: "視聴済みのエピソードを、整理されるまで何話分最適化したまま残すか。",
     deviceUnsupported: "最適化が必要：",
     deviceVariants: "デバイス版を {{count}} 件作成済み",
     optimizeTitle: "最適化の状況",

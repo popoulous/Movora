@@ -206,15 +206,12 @@ export interface FsListing {
 
 export interface ServerSettings {
   auto_normalize: boolean;
-  delete_original: boolean;
   auto_detect_intro: boolean;
   auto_scan: boolean;
   tmdb_language: string;
   metadata_extra_languages: string;
   device_prefetch: boolean;
-  device_retention: boolean;
   prepare_ahead_count: number;
-  retain_behind_count: number;
 }
 
 export type TaskStatus = "pending" | "running" | "done" | "failed";

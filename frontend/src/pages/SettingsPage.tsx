@@ -148,11 +148,9 @@ export function SettingsPage(): JSX.Element {
   const toggle = (
     key:
       | "auto_normalize"
-      | "delete_original"
       | "auto_detect_intro"
       | "auto_scan"
-      | "device_prefetch"
-      | "device_retention",
+      | "device_prefetch",
   ): void => {
     if (settings === null) return;
     const next = { ...settings, [key]: !settings[key] };
@@ -163,10 +161,7 @@ export function SettingsPage(): JSX.Element {
       .catch(() => undefined);
   };
 
-  const setCount = (
-    key: "prepare_ahead_count" | "retain_behind_count",
-    value: number,
-  ): void => {
+  const setCount = (key: "prepare_ahead_count", value: number): void => {
     if (settings === null || Number.isNaN(value)) return;
     const clamped = Math.max(0, Math.min(20, Math.trunc(value)));
     setSettings({ ...settings, [key]: clamped });
@@ -232,12 +227,6 @@ export function SettingsPage(): JSX.Element {
             on={settings.auto_normalize}
             onToggle={() => toggle("auto_normalize")}
           />
-          <Toggle
-            label={t("settings.deleteOriginal")}
-            description={t("settings.deleteOriginalDesc")}
-            on={settings.delete_original}
-            onToggle={() => toggle("delete_original")}
-          />
           <button
             onClick={normalizeAll}
             disabled={sweeping}
@@ -279,19 +268,6 @@ export function SettingsPage(): JSX.Element {
             value={settings.prepare_ahead_count}
             onChange={(value) => setCount("prepare_ahead_count", value)}
             disabled={!settings.device_prefetch}
-          />
-          <Toggle
-            label={t("settings.deviceRetention")}
-            description={t("settings.deviceRetentionDesc")}
-            on={settings.device_retention}
-            onToggle={() => toggle("device_retention")}
-          />
-          <NumberField
-            label={t("settings.retainBehind")}
-            description={t("settings.retainBehindDesc")}
-            value={settings.retain_behind_count}
-            onChange={(value) => setCount("retain_behind_count", value)}
-            disabled={!settings.device_retention}
           />
         </section>
       )}

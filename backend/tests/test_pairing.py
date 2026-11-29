@@ -10,7 +10,7 @@ from movora.config import Settings
 
 
 def _gated(tmp_path: Path) -> TestClient:
-    app = create_app(Settings(database_path=tmp_path / "t.db", secret_key="x"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db", secret_key="x"))
     client = TestClient(app)
     app.dependency_overrides.clear()  # exercise real auth
     return client

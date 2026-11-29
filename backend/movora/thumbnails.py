@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from movora.artifacts import require_owned
 from movora.ffprobe import probe_media
 
 _FALLBACK_SECONDS = 60.0  # seek here when the duration is unknown
@@ -13,6 +14,7 @@ _FALLBACK_SECONDS = 60.0  # seek here when the duration is unknown
 
 def extract_thumbnail(media_path: Path, out_path: Path, ffmpeg_path: str | None = None) -> bool:
     """Grab one frame ~15% in (past the OP/recap) and write it as a downscaled JPG."""
+    require_owned(out_path)
     ffmpeg = ffmpeg_path or shutil.which("ffmpeg")
     if ffmpeg is None or not media_path.is_file():
         return False

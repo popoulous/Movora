@@ -15,6 +15,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from movora.artifacts import owned
 from movora.ffprobe import probe_media
 
 
@@ -56,12 +57,14 @@ def select_audio_file(source: Path, index: int, cache_dir: Path, media_file_id: 
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None or not source.is_file():
         return None
-    cache_dir.mkdir(parents=True, exist_ok=True)
     out = cache_dir / f"{media_file_id}-a{index}.mp4"
+    tmp = cache_dir / f"{media_file_id}-a{index}.{os.getpid()}.part.mp4"
+    if not (owned(out) and owned(tmp)):
+        return None  # never write over someone's file; the original is served instead
+    cache_dir.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         if out.is_file() and out.stat().st_mtime >= source.stat().st_mtime:
             return out  # fresh cache hit
-    tmp = cache_dir / f"{media_file_id}-a{index}.{os.getpid()}.part.mp4"
     cmd = [
         ffmpeg, "-nostdin", "-y", "-i", str(source),
         "-map", "0:v:0?", "-map", f"0:a:{index}", "-c", "copy",

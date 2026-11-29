@@ -8,7 +8,9 @@ from movora.config import Settings
 
 def _client(tmp_path: Path, cors: str = "*") -> TestClient:
     return TestClient(
-        create_app(Settings(database_path=tmp_path / "t.db", secret_key="x", cors_origins=cors))
+        create_app(
+            Settings(database_path=tmp_path / "var" / "t.db", secret_key="x", cors_origins=cors)
+        )
     )
 
 

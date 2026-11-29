@@ -8,7 +8,7 @@ from movora.db.models import Library, LibraryKind, Series
 
 
 def _gated_client(tmp_path: Path) -> TestClient:
-    app = create_app(Settings(database_path=tmp_path / "t.db", secret_key="test-secret"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db", secret_key="test-secret"))
     client = TestClient(app)
     app.dependency_overrides.clear()  # drop the test bypass to exercise the real login gate
     return client
@@ -130,7 +130,7 @@ def test_login_rate_limit(tmp_path: Path) -> None:
 
 
 def test_library_access_is_granted_per_user(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db", secret_key="test-secret"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db", secret_key="test-secret"))
     client = TestClient(app)
     app.dependency_overrides.clear()
     client.post("/api/auth/setup", json={"username": "admin", "password": "pw"})

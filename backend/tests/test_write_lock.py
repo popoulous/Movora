@@ -48,7 +48,6 @@ from movora.db.models import (
     TaskType,
     User,
     UserRole,
-    VariantStatus,
 )
 from movora.domain import CapabilityProfile, ParsedFields, SeriesMetadata
 from movora.intro import Markers
@@ -216,12 +215,14 @@ def test_scan_reads_titles_and_cleans_up_without_the_lock(
     monkeypatch.setattr(
         scanner_module, "unlink_paths", probe.wrap("unlink", artifacts_module.unlink_paths)
     )
-    monkeypatch.setattr(shutil, "rmtree", probe.wrap("rmtree", shutil.rmtree))
+    monkeypatch.setattr(
+        scanner_module, "remove_tree", probe.wrap("remove_tree", artifacts_module.remove_tree)
+    )
     task_id = _task(factory, type=TaskType.SCAN, library_id=library_id)
     _run(factory, task_id, tmp_path)
 
     assert _status(factory, task_id) == JobStatus.DONE
-    assert {"title", "unlink", "rmtree"} <= set(probe.calls)
+    assert {"title", "unlink", "remove_tree"} <= set(probe.calls)
     assert probe.violations == []
     assert not (data / "assets").exists() or not any((data / "assets").iterdir())
 
@@ -379,18 +380,13 @@ def cast_episode(session: Session, media_id: int) -> Episode:
     return media.episode
 
 
-def test_normalize_and_trash_run_without_the_lock(
+def test_normalize_runs_without_the_lock_and_keeps_the_original(
     tmp_path: Path,
     factory: sessionmaker[Session],
     probe: LockProbe,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (media_id,) = _one_episode(factory, tmp_path)
-    with factory() as session:
-        from movora import settings_store
-
-        settings_store.set_bool(session, settings_store.DELETE_ORIGINAL, True)
-        session.commit()
     out = tmp_path / "data" / "normalized" / f"{media_id}.mp4"
 
     def transcode(media_file: MediaFile, *_a: Any, **_k: Any) -> tuple[Path, str | None]:
@@ -399,20 +395,16 @@ def test_normalize_and_trash_run_without_the_lock(
 
     monkeypatch.setattr(normalize_module, "should_normalize", probe.wrap("probe", lambda _m: True))
     monkeypatch.setattr(normalize_module, "transcode_web", probe.wrap("ffmpeg", transcode))
-    monkeypatch.setattr(
-        normalize_module, "preserve_embedded_assets", probe.wrap("assets", lambda *_a: None)
-    )
-    trashed: list[str] = []
-    monkeypatch.setattr(normalize_module, "send2trash", probe.wrap("trash", trashed.append))
     task_id = _task(factory, type=TaskType.NORMALIZE, media_file_id=media_id)
     _run(factory, task_id, tmp_path)
 
     assert _status(factory, task_id) == JobStatus.DONE
-    assert {"probe", "ffmpeg", "assets", "trash"} <= set(probe.calls)
+    assert {"probe", "ffmpeg"} <= set(probe.calls)
     assert probe.violations == []
     with factory() as session:
         media = session.get(MediaFile, media_id)
-        assert media is not None and media.normalized_path == str(out) and media.original_deleted
+        assert media is not None and media.normalized_path == str(out)
+        assert not media.original_deleted and Path(media.path).is_file()  # untouched
         assert session.scalar(select(MediaVariant).where(MediaVariant.media_file_id == media_id))
 
 
@@ -520,42 +512,6 @@ def test_prefetch_and_codec_backfill_probe_without_the_lock(
     assert probe.calls.count("codecs") == 3 and probe.violations == []
 
 
-def test_rotation_deletes_variant_files_after_the_commit(
-    tmp_path: Path,
-    factory: sessionmaker[Session],
-    probe: LockProbe,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, _, ids = _device_series(factory, tmp_path, 4)
-    with factory() as session:
-        for media_id in ids[2:]:  # episodes 3 and 4 fall out of the window
-            path = _touch(tmp_path / "variants" / f"{media_id}.mp4", b"v")
-            session.add(
-                MediaVariant(
-                    media_file_id=media_id,
-                    recipe_id="mp4-h264-aac@1x",
-                    path=str(path),
-                    status=VariantStatus.READY,
-                    quality_score=80,
-                )
-            )
-        session.commit()
-    real_unlink = Path.unlink
-
-    def unlink(self: Path, missing_ok: bool = False) -> None:
-        probe.check(f"unlink {self.name}")
-        real_unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", unlink)
-    with factory() as session:
-        episode = cast_episode(session, ids[0])
-        removed = device_variants_module.enforce_retention(
-            session, episode.season.series, episode, ahead=1, behind=0
-        )
-    assert removed == 2
-    assert len(probe.calls) == 2 and probe.violations == []
-
-
 def test_a_codec_save_that_loses_the_race_leaves_the_session_usable(
     tmp_path: Path,
     factory: sessionmaker[Session],
@@ -577,90 +533,33 @@ def test_a_codec_save_that_loses_the_race_leaves_the_session_usable(
         assert session.get(MediaFile, media_id) is not None
 
 
-# --- delete_original: the trash can't be undone -------------------------------------------
+# --- the old delete-original flag ------------------------------------------------------
 
 
-def _normalized(factory: sessionmaker[Session], tmp_path: Path) -> tuple[int, Path]:
+def test_an_original_back_on_disk_clears_the_old_trash_flag(
+    tmp_path: Path,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A record flagged by the removed delete-original option whose original is on disk
+    after all: the next scan clears the flag (subtitles come from the original again);
+    record and mp4 both survive."""
     (media_id,) = _one_episode(factory, tmp_path)
     with factory() as session:
         media = session.get(MediaFile, media_id)
         assert media is not None
         media.normalized_path = str(_touch(tmp_path / "data" / "normalized" / f"{media_id}.mp4"))
+        media.original_deleted = True
         session.commit()
-        return media_id, Path(media.path)
-
-
-def _deleted_flag(factory: sessionmaker[Session], media_id: int) -> bool:
-    with factory() as session:
-        media = session.get(MediaFile, media_id)
-        assert media is not None
-        return media.original_deleted
-
-
-def test_no_trash_without_a_saved_intent(
-    tmp_path: Path,
-    factory: sessionmaker[Session],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    media_id, source = _normalized(factory, tmp_path)
-    trashed: list[str] = []
-    monkeypatch.setattr(normalize_module, "preserve_embedded_assets", lambda *_a: None)
-    monkeypatch.setattr(normalize_module, "send2trash", trashed.append)
-    other = HeldLock(tmp_path / "lock.db")
-    other.take()  # the intent can't be saved
-    try:
-        normalize_module._delete_original(factory, media_id, tmp_path / "assets")
-    finally:
-        other.release()
-    assert trashed == [] and source.exists() and not _deleted_flag(factory, media_id)
-
-
-def test_a_failed_trash_puts_the_flag_back(
-    tmp_path: Path,
-    factory: sessionmaker[Session],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    media_id, source = _normalized(factory, tmp_path)
-    monkeypatch.setattr(normalize_module, "preserve_embedded_assets", lambda *_a: None)
-
-    def refuse(_path: str) -> None:
-        raise OSError("trash unavailable")
-
-    monkeypatch.setattr(normalize_module, "send2trash", refuse)
-    normalize_module._delete_original(factory, media_id, tmp_path / "assets")
-    assert source.exists() and not _deleted_flag(factory, media_id)
-
-
-def test_a_half_finished_trash_heals_and_loses_nothing(
-    tmp_path: Path,
-    factory: sessionmaker[Session],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Intent saved, trash failed, and putting the flag back lost a race too: the next scan
-    finds the original on disk and sets it right; record and mp4 both survive."""
-    media_id, source = _normalized(factory, tmp_path)
-    monkeypatch.setattr(normalize_module, "preserve_embedded_assets", lambda *_a: None)
-    other = HeldLock(tmp_path / "lock.db")
-
-    def refuse_and_block(_path: str) -> None:
-        other.take()  # someone else is writing when the flag should go back
-        raise OSError("trash unavailable")
-
-    monkeypatch.setattr(normalize_module, "send2trash", refuse_and_block)
-    try:
-        normalize_module._delete_original(factory, media_id, tmp_path / "assets")
-    finally:
-        other.release()
-    assert _deleted_flag(factory, media_id)  # stuck half-way
+        source = Path(media.path)
+        library_id = session.scalars(select(Library.id)).one()
 
     monkeypatch.setattr(scanner_module, "probe_container_title", lambda _p: None)
-    with factory() as session:
-        library_id = session.scalars(select(Library.id)).one()
     _run(factory, _task(factory, type=TaskType.SCAN, library_id=library_id), tmp_path)
-    assert not _deleted_flag(factory, media_id)
     with factory() as session:
         media = session.get(MediaFile, media_id)
-        assert media is not None and Path(str(media.normalized_path)).is_file()
+        assert media is not None and not media.original_deleted
+        assert Path(str(media.normalized_path)).is_file()
     assert source.exists()
 
 
@@ -721,7 +620,8 @@ def test_a_scan_never_stays_running_after_a_lost_race(
 
 
 def _client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app(Settings(database_path=tmp_path / "lock.db")))
+    settings = Settings(database_path=tmp_path / "lock.db", data_dir=tmp_path / "data")
+    return TestClient(create_app(settings))
 
 
 def test_a_folder_taken_out_mid_scan_is_never_indexed_again(
@@ -1129,12 +1029,11 @@ def test_requeueing_orphans_waits_out_a_lock_instead_of_stopping_the_worker(
 # --- review round 2 ---------------------------------------------------------------------
 
 
-def test_a_trash_while_removing_a_folder_never_costs_the_mp4(
-    tmp_path: Path, factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The worker trashing an original right after the request checked for local-only
-    copies would leave the request deleting the mp4 -- the only copy -- unconfirmed."""
-
+def _folder_with_a_trashed_original(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> tuple[TestClient, str, int, Path]:
+    """A library with a second folder holding one episode flagged by the old
+    delete-original option — and its mp4 is NOT on disk right now (out of sight)."""
     disk_a, disk_b = tmp_path / "a", tmp_path / "b"
     _touch(disk_a / "Alpha" / "Alpha - 01.mkv")
     original = _touch(disk_b / "Beta" / "Beta - 01.mkv")
@@ -1147,31 +1046,26 @@ def test_a_trash_while_removing_a_folder_never_costs_the_mp4(
     with factory() as session:
         media = session.scalar(select(MediaFile).where(MediaFile.path == str(original.resolve())))
         assert media is not None
-        media_id = media.id
-        media.normalized_path = str(_touch(tmp_path / "data" / "normalized" / f"{media_id}.mp4"))
+        mp4 = tmp_path / "data" / "normalized" / f"{media.id}.mp4"
+        media.normalized_path = str(mp4)
+        media.original_deleted = True
         session.commit()
+    return client, url, folder_id, mp4
 
-    trashed: list[str] = []
-    monkeypatch.setattr(normalize_module, "preserve_embedded_assets", lambda *_a: None)
-    monkeypatch.setattr(normalize_module, "send2trash", trashed.append)
-    from movora.artifacts import copies_on_disk as real_check
 
-    raced: list[bool] = []
-
-    def check_while_the_worker_trashes(state: Any) -> bool:
-        if not raced:
-            raced.append(True)  # the worker's delete_original, right now
-            normalize_module._delete_original(factory, media_id, tmp_path / "assets")
-        return real_check(state)
-
-    monkeypatch.setattr("movora.api.routes.copies_on_disk", check_while_the_worker_trashes)
-    # The trash landed between the check and the delete: the request sees its copy state
-    # change under the lock, decides again, and now asks for the confirmation.
+def test_removing_a_folder_asks_for_a_trashed_original_even_with_its_copy_out_of_sight(
+    tmp_path: Path, factory: sessionmaker[Session]
+) -> None:
+    """The stored flag decides, not a look at the files: an mp4 that can't be seen for a
+    moment must not let the folder go without the confirmation."""
+    client, url, folder_id, _mp4 = _folder_with_a_trashed_original(tmp_path, factory)
     response = client.delete(f"{url}/{folder_id}")
-    assert raced
     assert response.status_code == 409
     assert response.json()["detail"] == {"code": "local_copies", "count": 1}
-    assert (tmp_path / "data" / "normalized" / f"{media_id}.mp4").exists()
+    with factory() as session:
+        assert session.scalar(select(MediaFile).where(MediaFile.original_deleted)) is not None
+    confirmed = client.delete(f"{url}/{folder_id}", params={"confirm_local_copies": "true"})
+    assert confirmed.status_code == 200
 
 
 def test_a_file_back_during_title_reads_keeps_its_entry(
@@ -1398,28 +1292,14 @@ def test_a_file_back_while_the_save_waits_for_the_lock_keeps_its_entry(
         assert state is not None and state.position_seconds == 456.0
 
 
-def test_removing_a_folder_checks_files_outside_the_write_lock(
+def test_removing_a_folder_decides_without_looking_at_any_file(
     tmp_path: Path,
     factory: sessionmaker[Session],
     probe: LockProbe,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    disk_a, disk_b = tmp_path / "a", tmp_path / "b"
-    _touch(disk_a / "Alpha" / "Alpha - 01.mkv")
-    original = _touch(disk_b / "Beta" / "Beta - 01.mkv")
-    client = _client(tmp_path)
-    library = client.post(
-        "/api/libraries", json={"path": str(disk_a), "name": "A", "kind": "anime"}
-    ).json()
-    url = f"/api/libraries/{library['id']}/folders"
-    folder_id = client.post(url, json={"path": str(disk_b)}).json()["extra_folders"][0]["id"]
-    with factory() as session:
-        media = session.scalar(select(MediaFile).where(MediaFile.path == str(original.resolve())))
-        assert media is not None
-        media.normalized_path = str(_touch(tmp_path / "data" / "normalized" / f"{media.id}.mp4"))
-        media.original_deleted = True  # a local-only copy: the check reads the file
-        session.commit()
-
+    client, url, folder_id, mp4 = _folder_with_a_trashed_original(tmp_path, factory)
+    _touch(mp4, b"mp4")
     real_is_file = Path.is_file
 
     def is_file(self: Path) -> bool:
@@ -1430,4 +1310,5 @@ def test_removing_a_folder_checks_files_outside_the_write_lock(
     monkeypatch.setattr(Path, "is_file", is_file)
     response = client.delete(f"{url}/{folder_id}", params={"confirm_local_copies": "true"})
     assert response.status_code == 200
-    assert probe.calls and probe.violations == []
+    assert probe.calls == []  # the decision came from the database alone
+    assert not mp4.exists()  # confirmed: Movora's own copy goes with the folder

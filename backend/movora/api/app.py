@@ -12,7 +12,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
 
 from movora import __version__, settings_store
 from movora.api.auth_routes import router as auth_router
@@ -20,8 +22,10 @@ from movora.api.capability_routes import router as capability_router
 from movora.api.deps import get_current_user
 from movora.api.device_routes import router as device_router
 from movora.api.routes import router
+from movora.artifacts import load_media_roots, overlaps_data_dir, own_data_dir
 from movora.config import INSECURE_SECRET_KEY, Settings, get_settings
 from movora.db.base import create_db_engine, create_session_factory, init_db
+from movora.db.models import Library, LibraryFolder
 from movora.devmode import start_devmode_timer
 from movora.metadata import (
     AniListProvider,
@@ -67,6 +71,27 @@ def _setup_file_logging(settings: Settings) -> None:
     if root.level == logging.NOTSET or root.level > logging.INFO:
         root.setLevel(logging.INFO)
     logging.getLogger("uvicorn.error").propagate = True  # carries the 500 tracebacks
+
+
+def _guard_own_files(settings: Settings, session_factory: sessionmaker[Session]) -> None:
+    """Tell the file guard what is Movora's (the data dir) and what never is (every
+    library folder), and warn about a folder that overlaps the data dir: Movora then
+    leaves its files alone rather than risk an original (see movora.artifacts)."""
+    own_data_dir(settings.data_dir)
+    with session_factory() as session:
+        load_media_roots(session)
+        folders = [
+            *session.scalars(select(Library.path)),
+            *session.scalars(select(LibraryFolder.path)),
+        ]
+    for folder in folders:
+        if overlaps_data_dir(folder):
+            logging.getLogger("movora").warning(
+                "library folder %s overlaps the data directory %s: Movora won't write or "
+                "delete anything under it — move the library or MOVORA_DATA_DIR apart",
+                folder,
+                settings.data_dir,
+            )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -141,6 +166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # folder only has to list. See movora.storage.
     configure_required_mounts(parse_required_mounts(settings.required_mounts))
     app.state.session_factory = create_session_factory(engine)
+    _guard_own_files(settings, app.state.session_factory)
     # The library kind picks the provider: anime -> AniList (Jikan/MAL, then TMDB when
     # the anime sources are unreachable), film/series -> TMDB. The TMDB tier is
     # search-only: its ids live in a different space than AniList/MAL ids, so a chain

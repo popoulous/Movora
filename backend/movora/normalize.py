@@ -29,13 +29,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from send2trash import send2trash
 from sqlalchemy import inspect, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from movora import settings_store
-from movora.artifacts import assets_dir
+from movora.artifacts import assets_dir, load_media_roots, owned, require_owned
 from movora.compat import fingerprint, parse_capabilities
 from movora.db.models import (
     Device,
@@ -81,7 +80,6 @@ from movora.subtitles import (
     discover_tracks_cached,
     embedded_extraction_pending,
     load_subtitle,
-    preserve_embedded_assets,
 )
 from movora.thumbnails import extract_thumbnail
 
@@ -208,7 +206,6 @@ def transcode_web(
 
     probe = probe_media(source) or {}
     args = planner.plan(probe, WEB_TARGET)
-    output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / f"{media_file.id}.mp4"
     duration = _as_float(probe.get("duration"))
     _ffmpeg_transcode(
@@ -244,10 +241,13 @@ def _ffmpeg_transcode(
 
     Shared by the web normalizer and the device-variant builder: writes to a ``.part``
     sibling, verifies the result, and only then atomically replaces the output — so a
-    killed/failed run never leaves a half-written file in place.
+    killed/failed run never leaves a half-written file in place. Refused (NotOwnedError)
+    unless both files are Movora's own: an output that is someone's original — a library
+    folder inside the data dir — must never be overwritten.
     """
-    output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_suffix(".part" + output.suffix)
+    require_owned(output, partial)
+    output.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [ffmpeg, "-nostdin", "-y", "-i", str(source), *args,
          "-progress", "pipe:1", "-nostats", "-loglevel", "error", str(partial)],
@@ -765,6 +765,8 @@ def clean_partials(output_dir: Path) -> int:
         return 0
     removed = 0
     for partial in output_dir.rglob("*.part.*"):
+        if not owned(partial):
+            continue  # someone's original that happens to look like a partial
         with contextlib.suppress(OSError):
             partial.unlink()
             removed += 1
@@ -886,6 +888,9 @@ def _drain(
 
 def _next_pending_task_id(session_factory: sessionmaker[Session]) -> int | None:
     with session_factory() as session:
+        # Before every task: whatever folder was added since (even by hand, straight into
+        # the database), nothing under it is written or deleted (see movora.artifacts).
+        load_media_roots(session)
         return session.scalars(
             select(Task.id)
             .where(Task.status == JobStatus.PENDING)
@@ -1184,14 +1189,7 @@ def _run_normalize_task(session: Session, task: Task, output_dir: Path) -> _Outc
         if row is not None:
             record_normalized(s, row, output, source_fp)
 
-    delete_original = settings_store.get_bool(session, settings_store.DELETE_ORIGINAL)
-    assets = output_dir.parent / "assets" / str(media_file_id)
-
-    def after(session_factory: sessionmaker[Session]) -> None:
-        if delete_original:
-            _delete_original(session_factory, media_file_id, assets)
-
-    return _done(None, record, after)
+    return _done(None, record)  # the original stays where it is, untouched
 
 
 def _device_profile_for_task(session: Session, task: Task) -> CapabilityProfile | None:
@@ -1260,50 +1258,6 @@ def _run_prepare_variant_task(session: Session, task: Task, output_dir: Path) ->
             record_variant(s, row, recipe_id, output, target, source_fp)
 
     return _done(None, record)
-
-
-def _delete_original(
-    session_factory: sessionmaker[Session], media_file_id: int, assets_dir: Path
-) -> None:
-    """Preserve subtitles/fonts, then send the original to the OS trash.
-
-    The trash can't be undone from here, so the intent is saved FIRST: if the flag never
-    reaches the database, the original is left alone (a later scan would otherwise see
-    it missing and drop the record together with the normalized mp4, the only copy left).
-    If the trash step fails after the flag was saved, the flag is put back; should that
-    write fail too, the next scan finds the original on disk and puts it back itself."""
-    with session_factory() as session:
-        media_file = session.get(MediaFile, media_file_id)
-        if media_file is None or media_file.normalized_path is None:
-            return  # only delete once a verified mp4 exists
-        source = Path(media_file.path)
-    if not source.is_file():
-        return
-    try:
-        preserve_embedded_assets(source, assets_dir)
-    except Exception:  # deletion is best-effort; never undo a successful normalize
-        return
-    if not _set_original_deleted(session_factory, media_file_id, True):
-        return
-    try:
-        send2trash(str(source))
-    except Exception:
-        _set_original_deleted(session_factory, media_file_id, False)
-
-
-def _set_original_deleted(
-    session_factory: sessionmaker[Session], media_file_id: int, value: bool
-) -> bool:
-    try:
-        with session_factory() as session:
-            media_file = session.get(MediaFile, media_file_id)
-            if media_file is None:
-                return False
-            media_file.original_deleted = value
-            session.commit()
-            return True
-    except OperationalError:
-        return False
 
 
 def _run_scan_task(session: Session, task: Task, output_dir: Path) -> _Outcome:

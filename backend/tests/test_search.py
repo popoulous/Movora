@@ -8,7 +8,7 @@ from movora.db.models import Library, LibraryKind, Series
 
 
 def test_search_matches_titles_across_libraries(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         library = Library(path="/a", name="A", kind=LibraryKind.ANIME)
@@ -37,7 +37,7 @@ def test_search_matches_titles_across_libraries(tmp_path: Path) -> None:
 def test_search_finds_the_translated_title_the_ui_shows(tmp_path: Path) -> None:
     """On a Hungarian UI the series shows its Hungarian title — searching for it has to
     find it, accents and case included."""
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         library = Library(path="/a", name="A", kind=LibraryKind.SERIES)

@@ -30,5 +30,5 @@ def test_extract_thumbnail_missing_source_returns_false(tmp_path: Path) -> None:
 
 
 def test_thumbnail_endpoint_404_without_thumbnail(tmp_path: Path) -> None:
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     assert client.get("/api/episodes/1/thumbnail").status_code == 404

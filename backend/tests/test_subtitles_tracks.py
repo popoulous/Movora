@@ -113,7 +113,7 @@ def _client_with_sidecars(tmp_path: Path) -> tuple[TestClient, int]:
     (media / "Show - 01.mp4").write_bytes(b"video-bytes")
     (media / "Show - 01.srt").write_text(SRT, encoding="utf-8")
     (media / "Show - 01.en.ass").write_text(ASS, encoding="utf-8")
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     library = client.post(
         "/api/libraries", json={"path": str(media), "name": "M", "kind": "movie"}
     ).json()

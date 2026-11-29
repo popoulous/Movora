@@ -538,16 +538,21 @@ def test_a_shared_thumbnail_survives_removing_a_duplicate(tmp_path: Path) -> Non
         assert not thumb.exists()
 
 
-def test_a_trashed_original_with_a_local_copy_is_never_pruned(tmp_path: Path) -> None:
+def test_a_trashed_original_is_never_pruned_even_with_its_copy_out_of_sight(
+    tmp_path: Path,
+) -> None:
+    """An original trashed by the old delete-original option: the stored flag alone keeps
+    its record — whether its mp4 is on disk or briefly out of sight — so a copy that can't
+    be seen for a moment never costs the entry, its history and the only playable copy."""
     root = tmp_path / "lib"
     trashed = _touch(root / "Show" / "Show - 01.mkv")
-    lost = _touch(root / "Show" / "Show - 02.mkv")
+    unseen = _touch(root / "Show" / "Show - 02.mkv")
     _touch(root / "Show" / "Show - 03.mkv")
     data_dir = tmp_path / "data"
     with _session() as session:
         library = _library(session, root)
         _scan(session, library, data_dir)
-        for path, copy_exists in ((trashed, True), (lost, False)):
+        for path, copy_exists in ((trashed, True), (unseen, False)):
             media = _media(session, path)
             assert media is not None
             mp4 = data_dir / "normalized" / f"{media.id}.mp4"
@@ -555,14 +560,14 @@ def test_a_trashed_original_with_a_local_copy_is_never_pruned(tmp_path: Path) ->
                 _touch(mp4)
             media.normalized_path = str(mp4)
             media.original_deleted = True
-            path.unlink()  # delete_original sent it to the trash
+            path.unlink()  # the old option sent it to the trash
         session.commit()
 
         _scan(session, library, data_dir)
 
         kept = _media(session, trashed)
         assert kept is not None and Path(str(kept.normalized_path)).is_file()
-        assert _media(session, lost) is None  # no playable copy left: a stale entry
+        assert _media(session, unseen) is not None  # its copy may only be out of sight
 
 
 # --- the expected mount ------------------------------------------------------
@@ -815,7 +820,7 @@ def test_a_task_queued_while_the_worker_lets_go_still_runs(
 
 
 def _client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    return TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
 
 
 def _create(client: TestClient, path: Path) -> dict[str, Any]:

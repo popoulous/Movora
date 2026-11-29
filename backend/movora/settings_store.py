@@ -9,9 +9,6 @@ from movora.db.models import Setting
 # Auto-optimize new media on scan. OFF by default — the owner prefers explicit control
 # (normalize per episode/series from the detail page, or "Normalize everything now").
 AUTO_NORMALIZE = "auto_normalize"
-# After a verified normalize, move the original to the OS trash to reclaim space
-# (off by default; embedded subtitles and fonts are preserved first).
-DELETE_ORIGINAL = "delete_original"
 # Detect intro/outro skip markers on scan (chapter names, else audio fingerprints).
 # Off by default — fingerprinting is CPU-heavy, so the owner opts in.
 AUTO_DETECT_INTRO = "auto_detect_intro"
@@ -29,19 +26,16 @@ METADATA_EXTRA_LANGUAGES = "metadata_extra_languages"
 # these so every client gets localized metadata out of the box; the base language is skipped
 # at fetch time. Keep in sync with the apps' LANGS.
 APP_LANGUAGES = ("hu", "en", "de", "fr", "es", "it", "ja")
-# Device-aware optimization (plan §13.2): build per-device variants ahead of playback,
-# and a sliding window of them to keep.
+# Device-aware optimization (plan §13.2): build per-device variants ahead of playback.
+# Variants are never rotated away: Movora deletes nothing of its own accord while the
+# original is there (see artifacts.py).
 DEVICE_PREFETCH = "device_prefetch"  # master switch: prepare per-device variants ahead
-DEVICE_RETENTION = "device_retention"  # auto-rotate: delete device variants outside the window
-PREPARE_AHEAD_COUNT = "prepare_ahead_count"  # episodes ahead to pre-build / keep
-RETAIN_BEHIND_COUNT = "retain_behind_count"  # watched episodes behind to keep
+PREPARE_AHEAD_COUNT = "prepare_ahead_count"  # episodes ahead to pre-build
 _DEFAULTS: dict[str, bool] = {
     AUTO_NORMALIZE: False,
-    DELETE_ORIGINAL: False,
     AUTO_DETECT_INTRO: False,
     AUTO_SCAN: True,
     DEVICE_PREFETCH: True,
-    DEVICE_RETENTION: True,
 }
 _STRING_DEFAULTS: dict[str, str] = {
     TMDB_LANGUAGE: "",  # unset -> the UI defaults it to your locale; the task falls back to en-US
@@ -51,7 +45,6 @@ _STRING_DEFAULTS: dict[str, str] = {
 }
 _INT_DEFAULTS: dict[str, int] = {
     PREPARE_AHEAD_COUNT: 2,
-    RETAIN_BEHIND_COUNT: 1,
 }
 
 

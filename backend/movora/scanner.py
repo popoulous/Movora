@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,13 +21,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from movora.artifacts import (
-    CopyState,
     assets_dir,
-    copies_on_disk,
-    copy_state,
-    has_local_copy,
     media_file_artifact_paths,
     release_episode_thumbnail,
+    remember_media_roots,
+    remove_tree,
     unlink_paths,
 )
 from movora.db.models import (
@@ -133,10 +130,9 @@ class ScanPlan:
     end_updates: dict[int, int | None] = field(default_factory=dict)  # episode id -> range
     moves: list[tuple[int, Placement]] = field(default_factory=list)  # media file id -> slot
     new_files: list[tuple[str, Placement]] = field(default_factory=list)
-    # Per doomed record: its generated files, and its copy state when the plan was made.
+    # Per doomed record: its generated files.
     artifacts: dict[int, list[Path]] = field(default_factory=dict)
     asset_dirs: dict[int, Path] = field(default_factory=dict)
-    copy_states: dict[int, CopyState] = field(default_factory=dict)
     # What the plan rests on, to re-check right before it is saved (see still_holds).
     mounts: list[tuple[Path, tuple[int, str] | None]] = field(default_factory=list)
     gone: list[str] = field(default_factory=list)  # doomed files under a prunable folder
@@ -192,6 +188,7 @@ def plan_scan(
     prober = title_prober or probe_container_title
     parser = parser_for(library.kind)
     roots = _current_roots(session, library)
+    remember_media_roots(roots)  # whatever happens, nothing under these is ever deleted
     walks = [_walk_root(root) for root in roots]
     # Confirm each listing once, before anything is built on it: a share can come off (or
     # be swapped for another mount) while it is walked, and a listing taken across such a
@@ -275,7 +272,6 @@ def plan_scan(
         if root_for(Path(media_file.path), prunable) is not None
     ]
     for media_file in doomed:
-        plan.copy_states[media_file.id] = copy_state(media_file)
         if data_dir is not None:
             plan.artifacts[media_file.id] = media_file_artifact_paths(media_file, data_dir)
             plan.asset_dirs[media_file.id] = assets_dir(media_file.id, data_dir)
@@ -287,17 +283,15 @@ def plan_scan(
 
 
 def still_holds(plan: ScanPlan) -> bool:
-    """Is what the plan rests on still true? The same mounts under each folder, every file
-    it would drop still gone, and none of them with a local-only copy since — a share
-    remounted or a file back must not lose an entry, its history and its mp4. Filesystem
-    and mount table only, so it runs outside any write transaction."""
+    """Is what the plan rests on still true? The same mounts under each folder, and every
+    file it would drop still gone — a share remounted or a file back must not lose an
+    entry, its history and its mp4. Filesystem and mount table only, so it runs outside
+    any write transaction."""
     for root, token in plan.mounts:
         state = mount_state(root)
         if not state.ok or state.token != token or not storage_available(root):
             return False
-    if any(Path(path).is_file() for path in plan.gone):
-        return False
-    return not any(copies_on_disk(state) for state in plan.copy_states.values())
+    return not any(Path(path).is_file() for path in plan.gone)
 
 
 def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
@@ -309,10 +303,9 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
     plan.removed = []
     for media_file_id in plan.doomed:
         media_file = session.get(MediaFile, media_file_id)
-        # Compared under the lock, from the database alone: if the record's copies changed
-        # since the plan (its original trashed, a copy made), dropping it is no longer the
-        # decision the plan made — keep it; the next scan decides afresh.
-        if media_file is None or copy_state(media_file) != plan.copy_states.get(media_file_id):
+        # Read under the lock: a record whose original was trashed by the old (removed)
+        # delete-original option lives on only as Movora's copy, and is never pruned.
+        if media_file is None or media_file.original_deleted:
             continue
         release_episode_thumbnail(media_file)
         session.delete(media_file)
@@ -324,7 +317,7 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
         if episode is not None:
             # Reload the collection first: the files just deleted are still listed in it,
             # and the delete-orphan cascade would try to delete them a second time. A file
-            # kept above (a local-only copy) keeps its episode.
+            # kept above (a trashed original's copy) keeps its episode.
             session.expire(episode, ["media_files"])
             if not episode.media_files:
                 session.delete(episode)
@@ -375,13 +368,13 @@ def apply_scan(session: Session, plan: ScanPlan) -> list[int]:
 
 def remove_scan_artifacts(plan: ScanPlan) -> None:
     """Phase 3, after the commit: delete the generated files of the dropped records."""
-    # Only the records the save really dropped: one it kept (its copies changed) keeps its
-    # mp4 — which may be the only playable copy left.
+    # Only the records the save really dropped: one it kept keeps its mp4 — which may be
+    # the only playable copy left.
     for media_file_id in plan.removed:
         unlink_paths(plan.artifacts.get(media_file_id, []))
         directory = plan.asset_dirs.get(media_file_id)
         if directory is not None:
-            shutil.rmtree(directory, ignore_errors=True)
+            remove_tree(directory)
 
 
 def _placement(target: _Target, episode_title: str | None = None) -> Placement:
@@ -614,8 +607,9 @@ def _find_missing(
     a different thing: it really was emptied, and its entries have to go, or the last
     deleted file would linger as a card that plays nothing. A file under none of the
     library's folders belonged to a folder taken out of the library, so it goes too.
-    Never dropped: a record whose original was sent to the trash on purpose while
-    Movora's own playable copy is the only one left.
+    Never dropped: a record whose original was sent to the trash by the old (removed)
+    delete-original option — the stored flag alone decides, no file is looked at, so a
+    copy that is briefly out of sight can't let it go.
     """
     missing: list[MediaFile] = []
     for media_file in indexed:
@@ -627,7 +621,7 @@ def _find_missing(
             gone = media_file.path not in on_disk and not path.is_file()
         else:
             continue
-        if gone and not has_local_copy(media_file):
+        if gone and not media_file.original_deleted:
             missing.append(media_file)
     return missing
 

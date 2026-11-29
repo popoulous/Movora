@@ -32,7 +32,7 @@ def _client_with_episode(tmp_path: Path) -> tuple[TestClient, int, bytes]:
     media.mkdir()
     payload = b"MOVORA-FAKE-MP4-BYTES-0123456789"
     (media / "Show - 01.mp4").write_bytes(payload)
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     library = client.post(
         "/api/libraries", json={"path": str(media), "name": "M", "kind": "movie"}
     ).json()

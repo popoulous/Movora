@@ -1,10 +1,12 @@
-"""Device-aware prefetch + retention (plan §13.2)."""
+"""Device-aware prefetch (plan §13.2). Variants are never rotated away."""
 
+import json
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
+from movora import device_variants as device_variants_module
 from movora.db.base import create_db_engine, create_session_factory, init_db
 from movora.db.models import (
     Device,
@@ -21,7 +23,7 @@ from movora.db.models import (
     UserRole,
     VariantStatus,
 )
-from movora.device_variants import enforce_retention, ensure_device_variants
+from movora.device_variants import ensure_device_variants, run_device_prefetch
 from movora.domain import CapabilityProfile
 from movora.normalize import PRIORITY_DEVICE_NOW, PRIORITY_WATCH_AHEAD
 
@@ -112,41 +114,34 @@ def test_distinct_profiles_get_separate_variants(
         assert len(list(session.scalars(select(Task.id)))) == 2
 
 
-def test_retention_keeps_window_and_web_variant(tmp_path: Path) -> None:
-    with _factory()() as session:  # type: ignore[operator]
-        _device, series, eps = _build(session, tmp_path, 5)
+def test_prefetch_keeps_every_existing_variant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Playing an episode prepares the next ones and deletes nothing: the variants of the
+    episodes far behind and far ahead stay, files and rows (the old rotation is gone)."""
+    monkeypatch.setattr(device_variants_module, "start_workers", lambda *_args: None)
+    factory = _factory()
+    with factory() as session:  # type: ignore[operator]
+        device, _series, eps = _build(session, tmp_path, 5)
+        device.capabilities = json.dumps(
+            {"video_codecs": list(TV.video_codecs), "audio_codecs": list(TV.audio_codecs)}
+        )
         for episode in eps:
-            media_file = episode.media_files[0]
             path = tmp_path / f"v{episode.number}.mp4"
             path.write_bytes(b"v")
             session.add(
                 MediaVariant(
-                    media_file_id=media_file.id, recipe_id="mp4-h264-aac@1", path=str(path),
-                    status=VariantStatus.READY, quality_score=80,
+                    media_file_id=episode.media_files[0].id, recipe_id="mp4-h264-aac@1",
+                    path=str(path), status=VariantStatus.READY, quality_score=80,
                     video_codec="h264", audio_codec="aac", container="mp4",
                 )
             )
-        # A web Direct-Play variant on ep1 must survive rotation.
-        web = tmp_path / "web1.mp4"
-        web.write_bytes(b"w")
-        session.add(
-            MediaVariant(
-                media_file_id=eps[0].media_files[0].id, recipe_id="mp4-h264-aac-vtt@1",
-                path=str(web), status=VariantStatus.READY, quality_score=90,
-                video_codec="h264", audio_codec="aac", container="mp4",
-            )
-        )
         session.commit()
-        # Watching ep3 (index 2), keep 1 behind + 1 ahead -> window ep2..ep4.
-        removed = enforce_retention(session, series, eps[2], ahead=1, behind=1)
-        assert removed == 2  # ep1 + ep5 device variants
-        assert not (tmp_path / "v1.mp4").exists()  # ep1 device variant deleted
-        assert not (tmp_path / "v5.mp4").exists()  # ep5 device variant deleted
-        assert (tmp_path / "v3.mp4").exists()  # ep3 (current) kept
-        assert (tmp_path / "web1.mp4").exists()  # web variant never rotates
-        web_rows = list(
-            session.scalars(
-                select(MediaVariant).where(MediaVariant.recipe_id == "mp4-h264-aac-vtt@1")
-            )
-        )
-        assert len(web_rows) == 1
+        device_id, current = device.id, eps[2].id
+
+    run_device_prefetch(factory, tmp_path / "data" / "normalized", None, device_id, current)  # type: ignore[arg-type]
+
+    for number in range(1, 6):
+        assert (tmp_path / f"v{number}.mp4").exists()
+    with factory() as session:  # type: ignore[operator]
+        assert len(list(session.scalars(select(MediaVariant)))) == 5

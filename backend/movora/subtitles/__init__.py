@@ -26,7 +26,6 @@ from movora.subtitles.tracks import (
     embedded_extraction_pending,
     extract_fonts,
     load_subtitle,
-    preserve_embedded_assets,
 )
 
 __all__ = [
@@ -50,7 +49,6 @@ __all__ = [
     "embedded_extraction_pending",
     "extract_fonts",
     "load_subtitle",
-    "preserve_embedded_assets",
     "release_group",
     "render_srt",
     "srt_to_vtt",

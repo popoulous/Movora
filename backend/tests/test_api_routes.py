@@ -16,7 +16,7 @@ def _make_client(tmp_path: Path) -> tuple[TestClient, Path]:
         "[ReinForce] To Aru Kagaku no Railgun - 02 (BD).mkv",
     ):
         (media / name).write_bytes(b"")
-    return TestClient(create_app(Settings(database_path=tmp_path / "test.db"))), media
+    return TestClient(create_app(Settings(database_path=tmp_path / "var" / "test.db"))), media
 
 
 def test_create_scan_and_browse(tmp_path: Path) -> None:
@@ -69,7 +69,7 @@ def test_cancel_tasks_drops_queued(tmp_path: Path) -> None:
     media = tmp_path / "media"
     media.mkdir()
     (media / "[ReinForce] To Aru Kagaku no Railgun - 01 (BD).mkv").write_bytes(b"")
-    app = create_app(Settings(database_path=tmp_path / "test.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "test.db"))
     client = TestClient(app)
     client.post("/api/libraries", json={"path": str(media), "name": "A", "kind": "anime"})
 
@@ -131,8 +131,8 @@ def test_delete_library_removes_generated_files(tmp_path: Path) -> None:
     media_file_id = client.get(f"/api/episodes/{episode_id}/playback").json()["media_file_id"]
 
     # Simulate a generated normalized output for this media file.
-    normalized = tmp_path / "normalized"
-    normalized.mkdir()
+    normalized = tmp_path / "var" / "normalized"  # under the data dir
+    normalized.mkdir(parents=True)
     generated = normalized / f"{media_file_id}.mp4"
     generated.write_bytes(b"x")
 

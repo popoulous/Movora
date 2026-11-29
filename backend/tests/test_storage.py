@@ -51,7 +51,7 @@ def test_libraries_report_storage_that_went_away(tmp_path: Path) -> None:
     media = tmp_path / "media"
     media.mkdir()
     (media / "Show - 01.mkv").write_bytes(b"x")
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     assert _library(client, media)["available"] is True
 
     shutil.rmtree(media)  # the share went away, taking the library folder with it
@@ -63,7 +63,7 @@ def test_an_emptied_library_is_not_an_outage(tmp_path: Path) -> None:
     media = tmp_path / "media"
     media.mkdir()
     (media / "Show - 01.mkv").write_bytes(b"x")
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     assert _library(client, media)["available"] is True
 
     (media / "Show - 01.mkv").unlink()  # made room on the share; the share is fine
@@ -77,7 +77,7 @@ def test_playback_says_the_storage_is_gone_not_that_the_file_vanished(
     media = tmp_path / "media"
     media.mkdir()
     (media / "Show - 01.mkv").write_bytes(b"x")
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     library = _library(client, media)
     series = client.get(f"/api/libraries/{library['id']}/series").json()
     detail = client.get(f"/api/series/{series[0]['id']}").json()
@@ -95,7 +95,7 @@ def test_a_single_deleted_file_is_a_404_not_a_storage_outage(tmp_path: Path) -> 
     media.mkdir()
     (media / "Show - 01.mkv").write_bytes(b"x")
     (media / "Show - 02.mkv").write_bytes(b"x")
-    client = TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    client = TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
     library = _library(client, media)
     series = client.get(f"/api/libraries/{library['id']}/series").json()
     detail = client.get(f"/api/series/{series[0]['id']}").json()

@@ -270,7 +270,7 @@ def test_enrich_stores_extra_language_translations() -> None:
 
 
 def test_read_endpoints_localize_with_fallback(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         library = Library(path="/a", name="A", kind=LibraryKind.MOVIE)
@@ -293,7 +293,7 @@ def test_read_endpoints_localize_with_fallback(tmp_path: Path) -> None:
 
 
 def test_series_detail_resolves_recommendation_targets(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         library = Library(path="/a", name="A", kind=LibraryKind.ANIME)
@@ -322,7 +322,7 @@ def test_enrich_endpoint_sets_cover_and_year(tmp_path: Path) -> None:
     media.mkdir()
     (media / "To Aru Kagaku no Railgun - S01E01.mkv").write_bytes(b"")
 
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     stub = _StubProvider()
     app.state.metadata_provider = MetadataRegistry(anime=stub, movie=stub, series=stub)
     client = TestClient(app)

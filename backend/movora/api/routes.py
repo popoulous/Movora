@@ -6,7 +6,6 @@ import contextlib
 import json
 import logging
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -52,12 +51,14 @@ from movora.api.schemas import (
     WatchStateUpdate,
 )
 from movora.artifacts import (
-    CopyState,
     assets_dir,
-    copies_on_disk,
-    copy_state,
+    load_media_roots,
     media_file_artifact_paths,
+    overlaps_data_dir,
+    owned,
     release_episode_thumbnail,
+    remember_media_roots,
+    remove_tree,
     unlink_paths,
 )
 from movora.audio import audio_tracks, select_audio_file
@@ -147,6 +148,7 @@ def create_library(
         library = Library(path=str(path), name=payload.name, kind=payload.kind)
         session.add(library)
         _commit_folder_change(session)
+        remember_media_roots([path])
     session.refresh(library)
     # Automation-first: a SCAN task chains metadata + normalization right after adding.
     enqueue_scan(session, library.id)
@@ -187,7 +189,9 @@ def _normalize_folder(raw: str) -> Path:
 
 def _reject_conflict(session: Session, path: Path) -> None:
     """409 when ``path`` is, contains, or sits inside a folder of any library: one file
-    indexed under two folders would be claimed by both (media_file.path is unique)."""
+    indexed under two folders would be claimed by both (media_file.path is unique). 400
+    when it overlaps Movora's data directory: originals there would sit next to (or be)
+    Movora's own generated files, which it writes and deletes."""
     existing = [
         *session.scalars(select(Library.path)),
         *session.scalars(select(LibraryFolder.path)),
@@ -196,21 +200,15 @@ def _reject_conflict(session: Session, path: Path) -> None:
         other = Path(os.path.normpath(raw))
         if path == other or path.is_relative_to(other) or other.is_relative_to(path):
             raise HTTPException(status_code=409, detail=f"overlaps the library folder {raw}")
+    if overlaps_data_dir(path):
+        raise HTTPException(
+            status_code=400, detail="a library folder can't overlap Movora's data directory"
+        )
 
 
-_DECIDE_ATTEMPTS = 5
-
-
-def _folder_contents(
-    session: Session, library_id: int, folder_id: int
-) -> tuple[list[MediaFile], dict[int, CopyState]] | None:
-    """The media files indexed from a library folder and their copy states (database
-    only), or None if the folder is no longer the library's."""
-    folder = session.get(LibraryFolder, folder_id)
-    if folder is None or folder.library_id != library_id:
-        return None
-    root = Path(folder.path)
-    files = [
+def _folder_contents(session: Session, library_id: int, root: Path) -> list[MediaFile]:
+    """The media files indexed from a library folder (database only)."""
+    return [
         media_file
         for media_file in session.scalars(
             select(MediaFile)
@@ -222,7 +220,6 @@ def _folder_contents(
         )
         if root_for(Path(media_file.path), [root]) is not None
     ]
-    return files, {media_file.id: copy_state(media_file) for media_file in files}
 
 
 def _request_rescan(session: Session, library_id: int) -> None:
@@ -292,6 +289,7 @@ def add_library_folder(
         # Saved with the folder, so a scan already running with the old list plans again.
         _request_rescan(session, library.id)
         _commit_folder_change(session)
+        remember_media_roots([path])
     enqueue_scan(session, library.id)
     _run_worker(request, background)
     session.refresh(library)
@@ -310,33 +308,22 @@ def remove_library_folder(
 ) -> LibraryRead:
     """Take a folder out of the library and drop what was indexed from it, right away and
     whatever state its disk is in (the originals are untouched). Episodes whose original
-    was deliberately deleted live on only as Movora's own copy; dropping those needs
-    ``confirm_local_copies``, otherwise the answer is 409 with how many there are."""
-    # Two phases, so files are only looked at outside the write lock. First, with no lock:
-    # what the folder holds and which of it lives on only as Movora's own copy (that check
-    # reads files). Then, under the lock: confirm from the database alone that none of it
-    # changed meanwhile — the worker trashing an original right after the check would
-    # otherwise have this request delete the mp4, the only copy left, unconfirmed.
-    for _ in range(_DECIDE_ATTEMPTS):
-        seen = _folder_contents(session, library_id, folder_id)
-        session.rollback()  # end the read; nothing is held while the files are checked
-        if seen is None:
-            raise HTTPException(status_code=404, detail="folder not found")
-        local_only = sum(1 for state in seen[1].values() if copies_on_disk(state))
-        if local_only and not confirm_local_copies:
-            raise HTTPException(
-                status_code=409, detail={"code": "local_copies", "count": local_only}
-            )
-        _request_rescan(session, library_id)  # takes the write lock
-        now = _folder_contents(session, library_id, folder_id)
-        if now is not None and now[1] == seen[1]:
-            break
-        session.rollback()  # something changed while deciding: decide again
-    else:
-        raise HTTPException(status_code=503, detail="the folder keeps changing; try again")
+    was trashed by the old delete-original option live on only as Movora's own copy;
+    dropping those needs ``confirm_local_copies``, otherwise the answer is 409 with how
+    many there are."""
+    # Decided under the write lock, from the database alone — the stored flag, never a
+    # look at the files, so nothing can change between the decision and the delete.
+    _request_rescan(session, library_id)  # takes the write lock
     folder = session.get(LibraryFolder, folder_id)
-    assert folder is not None  # just confirmed under the lock
-    affected = now[0]
+    if folder is None or folder.library_id != library_id:
+        session.rollback()
+        raise HTTPException(status_code=404, detail="folder not found")
+    affected = _folder_contents(session, library_id, Path(folder.path))
+    local_only = sum(1 for media_file in affected if media_file.original_deleted)
+    if local_only and not confirm_local_copies:
+        session.rollback()
+        raise HTTPException(status_code=409, detail={"code": "local_copies", "count": local_only})
+    load_media_roots(session)  # the folder stays a media root: its originals are never ours
     data_dir = request.app.state.settings.data_dir
     media_file_ids = {media_file.id for media_file in affected}
     # Same order as a library delete: gather paths while the rows are attached, delete the
@@ -357,7 +344,7 @@ def remove_library_folder(
     cancel_transcodes(media_file_ids, pids)
     unlink_paths(artifacts)
     for directory in asset_dirs:
-        shutil.rmtree(directory, ignore_errors=True)
+        remove_tree(directory)
     enqueue_scan(session, library_id)
     _run_worker(request, background)
     refreshed = session.get(Library, library_id)
@@ -397,16 +384,19 @@ def delete_library(
         if media_file.episode.thumbnail_path:
             artifacts.append(Path(media_file.episode.thumbnail_path))
     pids = transcode_pids(session, media_file_ids)  # read pids before deleting the tasks
+    load_media_roots(session)  # its folders stay media roots: their originals are never ours
     session.delete(library)  # cascade-delete rows FIRST so the worker won't retry
     session.commit()
     cancel_transcodes(media_file_ids, pids)  # then kill the ffmpeg(s) so the files unlock
     unlink_paths(artifacts)
     for directory in asset_dirs:
-        shutil.rmtree(directory, ignore_errors=True)
+        remove_tree(directory)
 
 
 def _unlink_quiet(path: Path) -> None:
     # May still be held by a terminating process; it cleans up its own partial.
+    if not owned(path):
+        return
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
 
@@ -844,7 +834,7 @@ def episode_playback(
     series = season.series
     # A file we can't find is either a share that went away or a file that was deleted,
     # and the client can only say something useful if we tell it which. An original that
-    # was deliberately removed (delete_original) still plays from its local copy, so this
+    # was trashed by the old delete-original option still plays from its local copy, so this
     # only fires when nothing local can stand in for it.
     missing = not Path(media_file.path).is_file()
     if missing and media_file.normalized_path is None and not media_file.variants:
@@ -1379,8 +1369,6 @@ def update_settings(
 ) -> SettingsRead:
     if payload.auto_normalize is not None:
         settings_store.set_bool(session, settings_store.AUTO_NORMALIZE, payload.auto_normalize)
-    if payload.delete_original is not None:
-        settings_store.set_bool(session, settings_store.DELETE_ORIGINAL, payload.delete_original)
     if payload.auto_detect_intro is not None:
         settings_store.set_bool(
             session, settings_store.AUTO_DETECT_INTRO, payload.auto_detect_intro
@@ -1395,15 +1383,9 @@ def update_settings(
         )
     if payload.device_prefetch is not None:
         settings_store.set_bool(session, settings_store.DEVICE_PREFETCH, payload.device_prefetch)
-    if payload.device_retention is not None:
-        settings_store.set_bool(session, settings_store.DEVICE_RETENTION, payload.device_retention)
     if payload.prepare_ahead_count is not None:
         settings_store.set_int(
             session, settings_store.PREPARE_AHEAD_COUNT, payload.prepare_ahead_count
-        )
-    if payload.retain_behind_count is not None:
-        settings_store.set_int(
-            session, settings_store.RETAIN_BEHIND_COUNT, payload.retain_behind_count
         )
     return _read_settings(session)
 
@@ -1411,7 +1393,6 @@ def update_settings(
 def _read_settings(session: Session) -> SettingsRead:
     return SettingsRead(
         auto_normalize=settings_store.get_bool(session, settings_store.AUTO_NORMALIZE),
-        delete_original=settings_store.get_bool(session, settings_store.DELETE_ORIGINAL),
         auto_detect_intro=settings_store.get_bool(session, settings_store.AUTO_DETECT_INTRO),
         auto_scan=settings_store.get_bool(session, settings_store.AUTO_SCAN),
         tmdb_language=settings_store.get_str(session, settings_store.TMDB_LANGUAGE),
@@ -1419,7 +1400,5 @@ def _read_settings(session: Session) -> SettingsRead:
             session, settings_store.METADATA_EXTRA_LANGUAGES
         ),
         device_prefetch=settings_store.get_bool(session, settings_store.DEVICE_PREFETCH),
-        device_retention=settings_store.get_bool(session, settings_store.DEVICE_RETENTION),
         prepare_ahead_count=settings_store.get_int(session, settings_store.PREPARE_AHEAD_COUNT),
-        retain_behind_count=settings_store.get_int(session, settings_store.RETAIN_BEHIND_COUNT),
     )

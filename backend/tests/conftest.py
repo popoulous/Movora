@@ -10,6 +10,8 @@ rate limit and its retries.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +21,7 @@ from movora import devmode as devmode_module
 from movora import normalize as normalize_module
 from movora.api import app as app_module
 from movora.api.deps import get_current_user
+from movora.artifacts import reset_guard
 from movora.db.models import User, UserRole
 from movora.domain import ParsedFields, SeriesMetadata
 
@@ -47,6 +50,14 @@ def _test_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     # The developer .env may carry a real webOS token; keep the keepalive timer off so
     # creating an app in a test never calls out to LG.
     monkeypatch.setattr(devmode_module, "_run_in_thread", False)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_file_guard() -> Iterator[None]:
+    """Each test registers its own data dir and library folders with the file guard."""
+    reset_guard()
+    yield
+    reset_guard()
 
 
 @pytest.fixture(autouse=True)

@@ -85,7 +85,7 @@ def test_resume_position_until_watched() -> None:
 
 
 def test_series_list_reports_episode_count_and_watch(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         series, episodes = _series_with_episodes(session, 4)
@@ -103,7 +103,7 @@ def test_series_list_reports_episode_count_and_watch(tmp_path: Path) -> None:
 
 
 def test_watch_state_endpoint_updates_series_detail(tmp_path: Path) -> None:
-    app = create_app(Settings(database_path=tmp_path / "t.db"))
+    app = create_app(Settings(database_path=tmp_path / "var" / "t.db"))
     client = TestClient(app)
     with app.state.session_factory() as session:
         series, episodes = _series_with_episodes(session, 2)

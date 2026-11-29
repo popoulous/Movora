@@ -12,7 +12,7 @@ HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is n
 
 
 def _client(tmp_path: Path) -> TestClient:
-    return TestClient(create_app(Settings(database_path=tmp_path / "t.db")))
+    return TestClient(create_app(Settings(database_path=tmp_path / "var" / "t.db")))
 
 
 def test_tasks_empty_initially(tmp_path: Path) -> None:

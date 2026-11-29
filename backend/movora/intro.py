@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+from movora.artifacts import require_owned
+
 # ffmpeg's chromaprint muxer emits one 32-bit hash per ~0.1238 s of audio (measured
 # asymptotic rate); good enough for second-level skip markers.
 SECONDS_PER_HASH = 0.1238
@@ -208,9 +210,11 @@ def _disk_store(path: Path, start: float, duration: float, value: np.ndarray) ->
         return
     try:
         stat = path.stat()
+        target = _disk_cache_file(_disk_cache_dir, path, start, duration)
+        require_owned(target)
         _disk_cache_dir.mkdir(parents=True, exist_ok=True)
         np.savez(
-            _disk_cache_file(_disk_cache_dir, path, start, duration),
+            target,
             fp=value,
             mtime_ns=stat.st_mtime_ns,
             size=stat.st_size,

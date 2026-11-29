@@ -1,9 +1,9 @@
-"""Device-aware prefetch + retention (IMPLEMENTATION_PLAN §13.2).
+"""Device-aware prefetch (IMPLEMENTATION_PLAN §13.2).
 
 When a device plays an episode we make sure a playable variant exists for the current
-episode and the next few (prefetch), and — if rotation is enabled — delete the device
-variants that fell outside a sliding window around what's being watched. The original
-files and the v1 web variant are never touched; only surgical device variants rotate.
+episode and the next few (prefetch). Variants are kept: nothing here deletes a file — a
+variant goes only with its media file (a library or folder removed by the owner, or an
+original that really disappeared from disk).
 
 This runs in the background (off the playback request), one transcode at a time on the
 heavy worker, with the current episode at top priority so it's ready first.
@@ -11,7 +11,6 @@ heavy worker, with the current episode at top priority so it's ready first.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import threading
 from pathlib import Path
@@ -41,7 +40,7 @@ from movora.normalize import (
     should_normalize,
     start_workers,
 )
-from movora.recipes import DEFAULT_RECIPE, recipe_id_for
+from movora.recipes import recipe_id_for
 
 # episode_playback schedules these two entry points as a BackgroundTask on every poll.
 # Without a lock, concurrent polls each run the "is a task already active?" check in their
@@ -143,41 +142,6 @@ def ensure_device_variants(
     return queued
 
 
-def enforce_retention(
-    session: Session, series: Series, current_episode: Episode, ahead: int, behind: int
-) -> int:
-    """Delete device variants outside the window [current-behind, current+ahead].
-
-    Keeps the episode being watched and a sliding window around it; never deletes the
-    original file or the v1 web variant. Returns how many variants were removed.
-    """
-    ordered = _ordered_episodes(series)
-    index = _index_of(ordered, current_episode.id)
-    if index is None:
-        return 0
-    keep = {ep.id for ep in ordered[max(0, index - behind) : index + ahead + 1]}
-    # Rows first, files after the commit: deleting files on the NAS while the write lock is
-    # held would make every other writer wait on the disk.
-    files: list[Path] = []
-    removed = 0
-    for episode in ordered:
-        if episode.id in keep:
-            continue
-        for media_file in episode.media_files:
-            for variant in list(media_file.variants):
-                if variant.recipe_id == DEFAULT_RECIPE.id:
-                    continue  # the web Direct-Play variant is not a rotating device variant
-                if variant.path:
-                    files.append(Path(variant.path))
-                session.delete(variant)
-                removed += 1
-    session.commit()
-    for path in files:
-        with contextlib.suppress(OSError):
-            path.unlink(missing_ok=True)
-    return removed
-
-
 def run_device_prefetch(
     session_factory: sessionmaker[Session],
     output_dir: Path,
@@ -186,7 +150,7 @@ def run_device_prefetch(
     episode_id: int,
 ) -> None:
     """Background entry point: build the current episode's variant on demand + prefetch the
-    next few, then rotate (if enabled). Gated by the optimize-on-play setting."""
+    next few. Gated by the optimize-on-play setting."""
     queued = False
     with _ENQUEUE_LOCK, session_factory() as session:
         if not settings_store.get_bool(session, settings_store.DEVICE_PREFETCH):
@@ -199,14 +163,11 @@ def run_device_prefetch(
         if profile is None:
             return
         ahead = settings_store.get_int(session, settings_store.PREPARE_AHEAD_COUNT)
-        behind = settings_store.get_int(session, settings_store.RETAIN_BEHIND_COUNT)
         queued = ensure_device_variants(session, profile, device.id, episode, ahead)
         if _warm_lookahead_subtitles(
             session, episode.season.series, episode, ahead, output_dir.parent
         ):
             queued = True
-        if settings_store.get_bool(session, settings_store.DEVICE_RETENTION):
-            enforce_retention(session, episode.season.series, episode, ahead, behind)
     if queued:
         start_workers(session_factory, output_dir, registry)
 
