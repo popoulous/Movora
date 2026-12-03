@@ -38,6 +38,7 @@ import {
 } from '../api/client';
 import {useDevice} from '../context/DeviceContext';
 import {useI18n, type Key} from '../i18n';
+import {useMediaButtons} from '../mediaButtons';
 import type {RootStackParamList} from '../navigation';
 import {theme} from '../theme';
 
@@ -445,6 +446,15 @@ export default function PlayerScreen({navigation, route}: Props): React.JSX.Elem
     videoRef.current?.seek(target);
   };
 
+  // One ±15s step; chained steps accumulate off the in-flight seek target.
+  const seekStep = (dir: 1 | -1): void => {
+    const from = seekTargetRef.current ?? current;
+    const target =
+      dir > 0 ? Math.min(duration || from, from + SEEK_STEP_S) : Math.max(0, from - SEEK_STEP_S);
+    seekTo(target);
+    setCurrent(target);
+  };
+
   // Single tap toggles the controls; a quick second tap on the left/right third seeks
   // ∓15s instead (chained taps accumulate off the in-flight seek target). The single-tap
   // action is deferred by DOUBLE_TAP_MS so a double tap can cancel it before it fires.
@@ -459,11 +469,7 @@ export default function PlayerScreen({navigation, route}: Props): React.JSX.Elem
         singleTapTimer.current = null;
       }
       lastTapRef.current = null;
-      const from = seekTargetRef.current ?? current;
-      const target =
-        side === 'r' ? Math.min(duration || from, from + SEEK_STEP_S) : Math.max(0, from - SEEK_STEP_S);
-      seekTo(target);
-      setCurrent(target);
+      seekStep(side === 'r' ? 1 : -1);
       return;
     }
     lastTapRef.current = {t: now, side};
@@ -679,6 +685,29 @@ export default function PlayerScreen({navigation, route}: Props): React.JSX.Elem
       },
     }),
   ).current;
+
+  // Headset / Bluetooth / remote media keys do what the matching on-screen control does.
+  useMediaButtons(action => {
+    if (ended) {
+      if (action === 'play' || action === 'next') {
+        goNext();
+      }
+      return;
+    }
+    if (action === 'play') {
+      setPaused(false);
+    } else if (action === 'pause' || action === 'stop') {
+      setPaused(true);
+    } else if (action === 'next') {
+      goTo(nextId);
+    } else if (action === 'previous') {
+      goTo(prevId);
+    } else if (action === 'forward') {
+      seekStep(1);
+    } else if (action === 'rewind') {
+      seekStep(-1);
+    }
+  }, !paused && !ended);
 
   const streamUrl = info ? mediaUrl(base, token, info.stream_url) : undefined;
 

@@ -34,6 +34,35 @@ const AUDIO_PREF_PREFIX = "movora_audio_pref_"; // + seriesId -> remembered audi
 const EP_W = 200;
 const EP_H = aspectHeight(EP_W, "16/9");
 
+// Media keys by DOM key name, and by keyCode for the LG remote (415/19/413/417/412, track
+// 425/424) and for Chromium's generic media keys (176-179).
+type MediaKey = "play" | "pause" | "toggle" | "stop" | "forward" | "rewind" | "next" | "previous";
+const MEDIA_KEY_NAMES: Record<string, MediaKey> = {
+  MediaPlay: "play",
+  MediaPause: "pause",
+  MediaPlayPause: "toggle",
+  MediaStop: "stop",
+  MediaFastForward: "forward",
+  MediaRewind: "rewind",
+  MediaTrackNext: "next",
+  MediaTrackPrevious: "previous",
+};
+const MEDIA_KEY_CODES: Record<number, MediaKey> = {
+  415: "play",
+  19: "pause",
+  179: "toggle",
+  413: "stop",
+  178: "stop",
+  417: "forward",
+  412: "rewind",
+  425: "next",
+  176: "next",
+  424: "previous",
+  177: "previous",
+};
+const mediaKey = (e: KeyboardEvent): MediaKey | undefined =>
+  MEDIA_KEY_NAMES[e.key] ?? MEDIA_KEY_CODES[e.keyCode];
+
 type SubSize = "s" | "m" | "l" | "xl" | "xxl" | "xxxl";
 type SubBg = "none" | "box" | "solid";
 type SubPos = "low" | "mid" | "high";
@@ -612,6 +641,25 @@ export default function PlayerView({ episodeId, onBack, onNext }: Props): React.
     else onNext(ep.id);
   };
 
+  // Remote / Bluetooth-headset media keys do what the matching on-screen control does, in
+  // every state of the player. Play and Pause are explicit rather than toggles, so a key the
+  // platform's media layer also acts on can't flip the state back.
+  const handleMediaKey = (key: MediaKey): void => {
+    const v = videoRef.current;
+    if (ended) {
+      if (key === "play" || key === "toggle" || key === "next") endAction();
+      return;
+    }
+    if (key === "play") void v?.play();
+    else if (key === "pause" || key === "stop") v?.pause();
+    else if (key === "toggle") togglePlay();
+    else if (key === "forward") seekBy(10);
+    else if (key === "rewind") seekBy(-10);
+    else if (key === "next") {
+      if (nextEpisodeId !== null) onNext(nextEpisodeId);
+    } else if (prevEpisodeId !== null) onNext(prevEpisodeId);
+  };
+
   const handleKeyDown = (e: KeyboardEvent): void => {
     const k = e.key;
     // Route every Back through history.back() -> our popstate handler (on webOS the
@@ -619,6 +667,13 @@ export default function PlayerView({ episodeId, onBack, onNext }: Props): React.
     if (k === "Escape" || k === "Backspace" || k === "GoBack" || e.keyCode === 461) {
       e.preventDefault();
       history.back();
+      return;
+    }
+
+    const media = mediaKey(e);
+    if (media) {
+      e.preventDefault();
+      handleMediaKey(media);
       return;
     }
 
