@@ -19,7 +19,7 @@ class MainApplication : Application(), ReactApplication {
         override fun getPackages(): List<ReactPackage> =
             PackageList(this).packages.apply {
               // App-local native modules are not autolinked.
-              add(MediaButtonsPackage())
+              add(MovoraPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"

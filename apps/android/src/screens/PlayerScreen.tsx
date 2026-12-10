@@ -39,6 +39,7 @@ import {
 import {useDevice} from '../context/DeviceContext';
 import {useI18n, type Key} from '../i18n';
 import {useMediaButtons} from '../mediaButtons';
+import {bufferHeapPercent} from '../memory';
 import type {RootStackParamList} from '../navigation';
 import {theme} from '../theme';
 
@@ -53,21 +54,23 @@ const CONTROLS_TIMEOUT = 4500;
 // (slow NAS sources buffer for a while). Treat the seek as landed once playback is
 // within this window of the target, so the progress bar doesn't snap back meanwhile.
 const SEEK_SETTLE_S = 1.5;
-// Give a slow remote (NAS) source more runway: a bigger forward buffer rebuffers
-// less violently, and a back-buffer keeps short rewinds instant instead of refetching.
-// maxHeapAllocationPercent caps the ExoPlayer byte buffer at ~half the app's heap
-// class; without it a high-bitrate Direct-Play MKV fills the Java heap until the app
-// OOM-crashes mid-playback. It is only enforced together with bufferingStrategy
-// DependingOnMemory (set on the <Video> below) — the default strategy ignores it.
+// Buffer continuously, as far ahead as the memory cap allows. With min < max the loader
+// filled to max, then idled until only min was left (measured over Tailscale: ~10 s bursts,
+// ~45 s idle, every refill starting from just 15 s of reserve) — one dip on a remote link and
+// playback stalled. min = max keeps topping the buffer up instead, so the cap, not the clock,
+// decides how far ahead it reaches (~2.5 min of a 12 Mbit/s 720p on a 512 MB heap).
+// No back-buffer: it is held inside the same byte cap, at the expense of the forward buffer
+// (30 s of a 4K REMUX alone is ~400 MB); a -15 s rewind simply refetches.
+// maxHeapAllocationPercent caps the byte buffer on the Java heap — without it a high-bitrate
+// file fills the heap until the app OOM-crashes — and is enforced only together with
+// bufferingStrategy DependingOnMemory (set on the <Video> below). See ../memory.ts.
 const BUFFER_CONFIG = {
-  minBufferMs: 15000,
-  maxBufferMs: 60000,
+  minBufferMs: 600000,
+  maxBufferMs: 600000,
   bufferForPlaybackMs: 2500,
   bufferForPlaybackAfterRebufferMs: 5000,
-  backBufferDurationMs: 30000,
-  // Measured: a 256 MB heap-class device plateaus ~75 MB under the OOM ceiling at
-  // this fraction (vs. ~35 MB at 0.5), while still buffering ~90 MB ahead.
-  maxHeapAllocationPercent: 0.35,
+  backBufferDurationMs: 0,
+  maxHeapAllocationPercent: bufferHeapPercent(),
 } as const;
 // Double-tap the left/right third of the frame to jump ∓15s (taps chain). A single tap
 // only toggles the controls, so it is deferred briefly to let a double tap pre-empt it.

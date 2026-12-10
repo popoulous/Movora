@@ -1,0 +1,51 @@
+diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
+index e16ac96..b33fe38 100644
+--- a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
++++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
+@@ -592,8 +592,25 @@ public class ReactExoplayerView extends FrameLayout implements
+             availableHeapInBytes = (int) Math.floor(activityManager.getMemoryClass() * maxHeap * 1024 * 1024);
+         }
+ 
++        // Media3 1.4+ calls this overload; DefaultLoadControl implements it directly, so without
++        // this override the memory checks below never ran and the buffer was capped by time only.
++        @Override
++        public boolean shouldContinueLoading(androidx.media3.exoplayer.LoadControl.Parameters parameters) {
++            if (!memoryAllowsLoading(parameters.bufferedDurationUs)) {
++                return false;
++            }
++            return super.shouldContinueLoading(parameters);
++        }
++
+         @Override
+         public boolean shouldContinueLoading(long playbackPositionUs, long bufferedDurationUs, float playbackSpeed) {
++            if (!memoryAllowsLoading(bufferedDurationUs)) {
++                return false;
++            }
++            return super.shouldContinueLoading(playbackPositionUs, bufferedDurationUs, playbackSpeed);
++        }
++
++        private boolean memoryAllowsLoading(long bufferedDurationUs) {
+             if (bufferingStrategy == BufferingStrategy.BufferingStrategyEnum.DisableBuffering) {
+                 return false;
+             } else if (bufferingStrategy == BufferingStrategy.BufferingStrategyEnum.DependingOnMemory) {
+@@ -611,6 +628,11 @@ public class ReactExoplayerView extends FrameLayout implements
+                         : ReactExoplayerView.DEFAULT_MIN_BUFFER_MEMORY_RESERVE;
+                 long reserveMemory = (long) minBufferMemoryReservePercent * runtime.maxMemory();
+                 long bufferedMs = bufferedDurationUs / (long) 1000;
++                // Safety net whatever the cap says: never let the heap run nearly full (the
++                // reserve check below is a no-op — the cast truncates the fraction to 0).
++                if (usedMemory > runtime.maxMemory() / 100 * 85 && bufferedMs > 2000) {
++                    return false;
++                }
+                 if (reserveMemory > freeMemory && bufferedMs > 2000) {
+                     // We don't have enough memory in reserve so we stop buffering to allow other components to use it instead
+                     return false;
+@@ -622,7 +644,7 @@ public class ReactExoplayerView extends FrameLayout implements
+                 }
+             }
+             // "default" case or normal case for "DependingOnMemory"
+-            return super.shouldContinueLoading(playbackPositionUs, bufferedDurationUs, playbackSpeed);
++            return true;
+         }
+     }
+ 
